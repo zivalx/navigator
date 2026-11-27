@@ -185,9 +185,10 @@ async def test_excluded_symbol_not_added(db_session):
 async def test_own_symbol_excluded_is_not_added(db_session):
     db_session.add(CompanyLinkExclusion(name_key=name_key(TEVA_NAME), symbol="TEVA.TA"))
     db_session.commit()
-    rows = TEVA_ROWS + [_row("TEVA.L", "LSE", disp="London")]
-    r = await link_symbol(db_session, "TEVA.TA", provider=FakeYahoo(rows=rows))
-    assert sorted(r.symbols) == ["TEVA", "TEVA.L"]
+    # Without its own (excluded) symbol only TEVA is left: nothing to link.
+    r = await link_symbol(db_session, "TEVA.TA", provider=FakeYahoo())
+    assert r.status == "no_match"
+    assert db_session.query(CompanyListing).count() == 0
 
 
 @pytest.mark.asyncio
@@ -277,3 +278,30 @@ async def test_new_listing_joins_existing_company_when_search_misses_siblings(db
     assert db_session.query(Company).count() == 1
     dry = await link_symbol(db_session, "TEVA.L", provider=lone, apply=False)
     assert dry.status == "linked"
+
+
+APPLE = "Apple Inc."
+
+
+@pytest.mark.asyncio
+async def test_us_stock_ignores_secondary_foreign_listings(db_session):
+    # AAPL's XETRA line has the same long name; a US stock links only within US venues.
+    metas = {"AAPL": {"currency": "USD", "exchangeName": "NMS",
+                      "fullExchangeName": "NasdaqGS", "longName": APPLE}}
+    rows = [_row("AAPL", "NMS", name=APPLE, disp="NASDAQ"),
+            _row("APC.DE", "GER", name=APPLE, disp="XETRA")]
+    r = await link_symbol(db_session, "AAPL", provider=FakeYahoo(metas=metas, rows=rows))
+    assert r.status == "no_match"
+    assert db_session.query(Company).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_foreign_stock_links_us_sibling_and_own_region_only(db_session):
+    name = "ASML Holding N.V."
+    metas = {"ASML.AS": {"currency": "EUR", "exchangeName": "AMS",
+                         "fullExchangeName": "Amsterdam", "longName": name}}
+    rows = [_row("ASML", "NMS", name=name, disp="NASDAQ"),
+            _row("ASML.AS", "AMS", name=name, disp="Amsterdam"),
+            _row("ASML.T", "TYO", name=name, disp="Tokyo")]
+    r = await link_symbol(db_session, "ASML.AS", provider=FakeYahoo(metas=metas, rows=rows))
+    assert r.status == "linked" and sorted(r.symbols) == ["ASML", "ASML.AS"]

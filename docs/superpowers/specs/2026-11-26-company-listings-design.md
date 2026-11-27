@@ -201,6 +201,7 @@ Symbols, counts and company names only. No quantities, costs or tokens.
 - Navigator keeps a company after its assets are deleted. It simply drops out of the export until an asset with one of its symbols comes back. There is no pruning.
 - Linking runs as a background task after `POST /assets/` returns, so asset creation is never slowed.
 - A copied alert shares dedupe keys with that listing's own alerts of the same kind.
+- (Found in browser testing.) Sister listings are kept only on US venues or in the asset's own region. Without this, almost every US stock linked to its identical-name XETRA line (AAPL ↔ APC.DE) and every US row got a tag. Signals arrive in US tickers, so a Tel Aviv or Amsterdam holding still gets its US sibling, while a US holding gets no company unless a foreign listing of it is itself in Navigator.
 
 ## Left to the builder
 

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, selectinload
 from ..models.asset import Asset, AssetType
 from ..models.company import Company, CompanyLinkExclusion, CompanyListing
 from ..providers.yahoo import YahooFinanceProvider
+from ..models.asset import MarketRegion
 from .asset_identity import VENUE_REGION
 
 
@@ -52,7 +53,16 @@ class LinkResult:
 async def _find_candidates(
     provider, symbol: str, meta: dict, key: str, excluded: set
 ) -> List[dict]:
-    """Listings of the same company: matching search rows plus the asset itself."""
+    """Listings of the same company: matching search rows plus the asset itself.
+
+    Sister listings are kept only on US venues or in the asset's own region.
+    Signals arrive in US tickers, so a Tel Aviv or Amsterdam listing needs its
+    US sibling, while a US stock's secondary listings (e.g. XETRA) add noise.
+    """
+    allowed = {MarketRegion.US}
+    own_region = VENUE_REGION.get(meta.get("exchangeName"))
+    if own_region is not None:
+        allowed.add(own_region)
     hits: Dict[str, dict] = {}
     for query in (base_ticker(symbol), meta["longName"]):
         for row in await provider.search_listings(query, SEARCH_LIMIT):
@@ -64,7 +74,7 @@ async def _find_candidates(
             sym
             and row.get("quote_type") == "EQUITY"
             and name_key(row.get("long_name") or "") == key
-            and row.get("exchange") in VENUE_REGION
+            and VENUE_REGION.get(row.get("exchange")) in allowed
             and sym not in excluded
         ):
             found[sym] = {
