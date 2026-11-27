@@ -229,3 +229,78 @@ async def link_symbol_background(symbol: str) -> None:
         logger.warning("company link %s background failed: %s", symbol.upper(), type(e).__name__)
     finally:
         db.close()
+
+
+# ------------------------------------------------------------ read / unlink
+from typing import Iterable
+
+from ..schemas.company import CompanyListingOut, CompanyOut
+
+
+def _to_out(company: Company) -> CompanyOut:
+    return CompanyOut(
+        id=company.id,
+        name=company.name,
+        listings=[
+            CompanyListingOut(
+                symbol=l.symbol, exchange=l.exchange,
+                exchange_name=l.exchange_name, currency=l.currency,
+            )
+            for l in company.listings
+        ],
+    )
+
+
+def list_companies(db: Session) -> List[CompanyOut]:
+    """Companies with two or more listings, sorted by name."""
+    companies = db.query(Company).order_by(Company.name, Company.id).all()
+    return [_to_out(c) for c in companies if len(c.listings) >= 2]
+
+
+def companies_by_symbol(db: Session, symbols: Iterable[str]) -> Dict[str, CompanyOut]:
+    """symbol -> its company (two or more listings only), one query for all."""
+    wanted = {s.upper() for s in symbols}
+    if not wanted:
+        return {}
+    company_ids = {
+        cid for (cid,) in db.query(CompanyListing.company_id)
+        .filter(CompanyListing.symbol.in_(wanted))
+    }
+    if not company_ids:
+        return {}
+    out: Dict[str, CompanyOut] = {}
+    for company in db.query(Company).filter(Company.id.in_(company_ids)):
+        if len(company.listings) < 2:
+            continue
+        dto = _to_out(company)
+        for l in company.listings:
+            if l.symbol in wanted:
+                out[l.symbol] = dto
+    return out
+
+
+def unlink_listing(db: Session, company_id: str, symbol: str) -> bool:
+    """Remove a listing and remember it so auto-linking never re-adds it.
+    A company left with one listing is deleted (its exclusions stay)."""
+    symbol = symbol.upper()
+    company = db.get(Company, company_id)
+    listing = (
+        db.query(CompanyListing)
+        .filter(CompanyListing.company_id == company_id, CompanyListing.symbol == symbol)
+        .first()
+    ) if company else None
+    if listing is None:
+        return False
+    already = db.query(CompanyLinkExclusion).filter(
+        CompanyLinkExclusion.name_key == company.name_key,
+        CompanyLinkExclusion.symbol == symbol,
+    ).first()
+    if already is None:
+        db.add(CompanyLinkExclusion(name_key=company.name_key, symbol=symbol))
+    db.delete(listing)
+    db.flush()
+    db.expire(company, ["listings"])
+    if len(company.listings) <= 1:
+        db.delete(company)
+    db.commit()
+    return True

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from typing import List
 import logging
@@ -8,6 +8,7 @@ from ..database import get_db
 from ..schemas import asset as schemas
 from ..models import asset as models
 
+from ..services.company_links import link_symbol_background
 from ..services.asset_identity import (
     ListingUnavailable,
     SymbolNotFound,
@@ -55,6 +56,7 @@ async def get_asset_by_symbol(symbol: str, db: Session = Depends(get_db)):
 @router.post("/", response_model=schemas.Asset, status_code=201)
 async def create_asset(
     asset_in: schemas.AssetCreate,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db)
 ):
     """Create a new asset."""
@@ -115,6 +117,9 @@ async def create_asset(
     db.add(asset)
     db.commit()
     db.refresh(asset)
+    if asset_type == schemas.AssetType.STOCK:
+        # Best-effort, after the response: never slows or fails the create.
+        background_tasks.add_task(link_symbol_background, symbol)
     return asset
 
 
