@@ -284,3 +284,16 @@ export interface DailyPnLResponse {
   period: PortfolioHistoryPeriod;
   points: DailyPnLPoint[];
 }
+
+export interface CompanyListing {
+  symbol: string;
+  exchange: string | null;
+  exchange_name: string | null;
+  currency: string | null;
+}
+
+export interface Company {
+  id: string;
+  name: string;
+  listings: CompanyListing[];
+}
