@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
 
@@ -19,6 +19,7 @@ from ..models.alert import AlertIntent, AlertRule, PriceAlert
 from ..models.asset import Asset, AssetType, MarketRegion
 from ..services import alerts as alerts_service
 from ..services.alerts import AlertSeedError, AlertValidationError
+from ..services.company_links import link_symbol_background
 from ..services.asset_identity import (
     ListingUnavailable,
     SymbolNotFound,
@@ -130,7 +131,10 @@ def _serialize(alert: PriceAlert) -> PriceAlertOut:
     )
 
 
-async def _resolve_asset(asset_id: Optional[str], symbol: Optional[str], db: Session) -> Asset:
+async def _resolve_asset(
+    asset_id: Optional[str], symbol: Optional[str], db: Session,
+    background_tasks: Optional[BackgroundTasks] = None,
+) -> Asset:
     """Resolve the target asset for an alert, creating a minimal Asset
     record by symbol if one doesn't exist yet (mirrors the
     resolve-or-create convenience the frontend expects for symbol-based
@@ -177,6 +181,8 @@ async def _resolve_asset(asset_id: Optional[str], symbol: Optional[str], db: Ses
     db.add(asset)
     db.commit()
     db.refresh(asset)
+    if background_tasks is not None:
+        background_tasks.add_task(link_symbol_background, symbol_upper)
     return asset
 
 
@@ -212,10 +218,14 @@ async def get_alerts(
 
 
 @router.post("/", response_model=PriceAlertOut, status_code=201)
-async def create_alert(alert_in: PriceAlertCreate, db: Session = Depends(get_db)):
+async def create_alert(
+    alert_in: PriceAlertCreate,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
     """Create a new alert, targeting an asset by assetId or by symbol
     (resolving/creating the asset if it doesn't exist yet)."""
-    asset = await _resolve_asset(alert_in.asset_id, alert_in.symbol, db)
+    asset = await _resolve_asset(alert_in.asset_id, alert_in.symbol, db, background_tasks)
 
     try:
         alert = await alerts_service.create_alert(

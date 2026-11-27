@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from ..models.asset import Asset, AssetType
 from ..models.company import Company, CompanyLinkExclusion, CompanyListing
@@ -105,7 +105,10 @@ def _write(db: Session, name: str, key: str, candidates: List[dict]) -> Optional
             logger.warning("listing %s already belongs to another company, left alone", c["symbol"])
             continue
         keep.append(c)
-    if len(keep) < 2:
+    # An existing company's listings count toward the threshold, so a new
+    # listing joins even when this run's search missed its siblings.
+    current = {l.symbol for l in company.listings} if company is not None else set()
+    if len(current | {c["symbol"] for c in keep}) < 2:
         return None
 
     if company is None:
@@ -158,6 +161,13 @@ async def link_symbol(
                 )
             }
             keep = [c for c in candidates if owned.get(c["symbol"], key) == key]
+            existing_company = (
+                db.query(Company).options(selectinload(Company.listings))
+                .filter(Company.name_key == key).first()
+            )
+            if existing_company is not None:
+                have = {c["symbol"] for c in keep}
+                keep += [{"symbol": l.symbol} for l in existing_company.listings if l.symbol not in have]
             if len(keep) < 2:
                 return LinkResult("no_match", None)
             return LinkResult("linked", None, sorted(c["symbol"] for c in keep), long_name)
@@ -253,7 +263,10 @@ def _to_out(company: Company) -> CompanyOut:
 
 def list_companies(db: Session) -> List[CompanyOut]:
     """Companies with two or more listings, sorted by name."""
-    companies = db.query(Company).order_by(Company.name, Company.id).all()
+    companies = (
+        db.query(Company).options(selectinload(Company.listings))
+        .order_by(Company.name, Company.id).all()
+    )
     return [_to_out(c) for c in companies if len(c.listings) >= 2]
 
 
@@ -269,7 +282,10 @@ def companies_by_symbol(db: Session, symbols: Iterable[str]) -> Dict[str, Compan
     if not company_ids:
         return {}
     out: Dict[str, CompanyOut] = {}
-    for company in db.query(Company).filter(Company.id.in_(company_ids)):
+    for company in (
+        db.query(Company).options(selectinload(Company.listings))
+        .filter(Company.id.in_(company_ids))
+    ):
         if len(company.listings) < 2:
             continue
         dto = _to_out(company)

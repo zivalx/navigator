@@ -263,3 +263,17 @@ async def test_search_listings_is_raw_and_keeps_long_name():
     assert rows[0] == {"symbol": "TEVA", "exchange": "NYQ", "exchange_name": "NYSE",
                        "quote_type": "EQUITY", "long_name": TEVA_NAME}
     assert len(rows) == 2 and rows[1]["quote_type"] == "OPTION"
+
+
+@pytest.mark.asyncio
+async def test_new_listing_joins_existing_company_when_search_misses_siblings(db_session):
+    # TEVA + TEVA.TA already linked; a third listing's search returns only itself.
+    await link_symbol(db_session, "TEVA.TA", provider=FakeYahoo())
+    metas = {"TEVA.L": {"currency": "GBP", "exchangeName": "LSE",
+                        "fullExchangeName": "LSE", "longName": TEVA_NAME}}
+    lone = FakeYahoo(metas=metas, rows=[_row("TEVA.L", "LSE", disp="LSE")])
+    r = await link_symbol(db_session, "TEVA.L", provider=lone)
+    assert r.status == "linked" and sorted(r.symbols) == ["TEVA", "TEVA.L", "TEVA.TA"]
+    assert db_session.query(Company).count() == 1
+    dry = await link_symbol(db_session, "TEVA.L", provider=lone, apply=False)
+    assert dry.status == "linked"

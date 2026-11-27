@@ -3,8 +3,9 @@ import { api } from '@/lib/api';
 import type { Company } from '@/lib/types';
 import { usePortfolio } from '@/contexts/PortfolioContext';
 
-// Linking runs in the background after a holding is added, so look again once.
-const RELOAD_DELAY_MS = 4000;
+// Linking runs in the background after a holding is added (up to ~10 s on the
+// backend), so look again shortly after and once more after that budget.
+const RELOAD_DELAYS_MS = [4000, 11000];
 
 /**
  * Companies listed on two or more exchanges, keyed by listing symbol.
@@ -35,8 +36,8 @@ export function useCompanies() {
       firstRun.current = false;
       return;
     }
-    const timer = setTimeout(() => void refresh(), RELOAD_DELAY_MS);
-    return () => clearTimeout(timer);
+    const timers = RELOAD_DELAYS_MS.map(ms => setTimeout(() => void refresh(), ms));
+    return () => timers.forEach(clearTimeout);
   }, [heldKey, refresh]);
 
   const bySymbol = useMemo(() => {

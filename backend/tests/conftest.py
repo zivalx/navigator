@@ -69,6 +69,7 @@ def no_background_company_link(monkeypatch):
         return None
 
     monkeypatch.setattr("app.routers.assets.link_symbol_background", _noop)
+    monkeypatch.setattr("app.routers.alerts.link_symbol_background", _noop)
 
 
 @pytest.fixture(autouse=True)
