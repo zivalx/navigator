@@ -12,7 +12,8 @@ from sqlalchemy.orm import Session
 from ..models.asset import Asset
 from ..models.holding import HoldingLot
 from ..models.watchlist import Watchlist, WatchlistItem
-from ..schemas.export import ExportedAsset, PositionsExport
+from ..schemas.export import ExportedAsset, ExportedCompany, PositionsExport
+from .company_links import companies_by_symbol
 
 
 def _value(v):
@@ -36,12 +37,22 @@ def build_positions_export(db: Session) -> PositionsExport:
     included = set(lots_by_asset) | set(watchlists_by_asset)
     assets = []
     if included:
-        for asset in db.query(Asset).filter(Asset.id.in_(included)).all():
-            assets.append(_export_asset(
+        rows = db.query(Asset).filter(Asset.id.in_(included)).all()
+        companies = companies_by_symbol(db, [a.symbol for a in rows])  # one query, no provider
+        for asset in rows:
+            company = companies.get(asset.symbol.upper())
+            exported = _export_asset(
                 asset,
                 lots_by_asset.get(asset.id, []),
                 sorted(watchlists_by_asset.get(asset.id, set())),
-            ))
+            )
+            if company is not None:
+                exported.company = ExportedCompany(
+                    company_id=company.id,
+                    name=company.name,
+                    listings=[l.model_dump() for l in company.listings],
+                )
+            assets.append(exported)
     assets.sort(key=lambda a: a.symbol)
 
     return PositionsExport(

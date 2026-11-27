@@ -170,7 +170,7 @@ def test_envelope(db_session, monkeypatch):
         "navigator_asset_id", "symbol", "name", "exchange", "asset_type",
         "market_region", "currency", "held", "total_quantity", "avg_cost",
         "avg_cost_currency", "cost_basis_complete", "cost_basis_issue",
-        "first_purchase_date", "watchlists",
+        "first_purchase_date", "watchlists", "company",
     }
     assert "account_name" not in r.text
     assert "tags" not in r.text
@@ -190,3 +190,52 @@ def test_no_provider_or_fx_calls(db_session, monkeypatch):
     a = make_asset(db_session, "AAA")
     add_lot(db_session, a, 1, 10, cost_currency=Currency.EUR)
     assert get_export(db_session, monkeypatch).status_code == 200
+
+
+# ------------------------------------------------------------------ company
+def _company(db, symbols, name="Teva Pharmaceutical Industries Limited"):
+    from app.models.company import Company, CompanyListing
+
+    c = Company(name=name, name_key=name.casefold())
+    db.add(c)
+    db.flush()
+    for s in symbols:
+        db.add(CompanyListing(company_id=c.id, symbol=s, exchange="TLV" if s.endswith(".TA") else "NYQ",
+                              exchange_name="Tel Aviv" if s.endswith(".TA") else "NYSE",
+                              currency="ILS" if s.endswith(".TA") else None))
+    db.commit()
+    return c
+
+
+def test_company_field_for_linked_asset(db_session, monkeypatch):
+    a = make_asset(db_session, "TEVA.TA")
+    add_lot(db_session, a, 5, 10)
+    c = _company(db_session, ["TEVA", "TEVA.TA"])
+    body = get_export(db_session, monkeypatch).json()
+    comp = body["assets"][0]["company"]
+    assert comp["company_id"] == c.id
+    assert comp["name"] == "Teva Pharmaceutical Industries Limited"
+    assert {l["symbol"] for l in comp["listings"]} == {"TEVA", "TEVA.TA"}
+    assert set(comp["listings"][0]) == {"symbol", "exchange", "exchange_name", "currency"}
+    assert body["schema_version"] == 1
+
+
+def test_company_field_null_without_company_or_with_one_listing(db_session, monkeypatch):
+    a = make_asset(db_session, "AAA")
+    b = make_asset(db_session, "SOLO")
+    add_lot(db_session, a, 1, 10)
+    add_lot(db_session, b, 1, 10)
+    _company(db_session, ["SOLO"], name="Solo Co")
+    body = get_export(db_session, monkeypatch).json()
+    assert [x["company"] for x in body["assets"]] == [None, None]
+
+
+def test_two_held_listings_share_one_company_id(db_session, monkeypatch):
+    a = make_asset(db_session, "TEVA")
+    b = make_asset(db_session, "TEVA.TA")
+    add_lot(db_session, a, 1, 10)
+    add_lot(db_session, b, 1, 10)
+    _company(db_session, ["TEVA", "TEVA.TA"])
+    body = get_export(db_session, monkeypatch).json()
+    ids = {x["company"]["company_id"] for x in body["assets"]}
+    assert len(ids) == 1
