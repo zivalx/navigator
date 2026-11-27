@@ -129,6 +129,7 @@ class YahooFinanceProvider(BaseProvider):
             "exchangeName": meta.get("exchangeName"),
             "fullExchangeName": meta.get("fullExchangeName"),
             "instrumentType": meta.get("instrumentType"),
+            "longName": meta.get("longName"),
         }
 
     async def get_quotes(self, symbols: List[str]) -> Dict[str, Dict]:
@@ -271,6 +272,26 @@ class YahooFinanceProvider(BaseProvider):
         gainers = [q for q in movers if (q.get("changePercent") or 0) > 0]
         losers = [q for q in reversed(movers) if (q.get("changePercent") or 0) < 0]
         return {"gainers": gainers[:limit], "losers": losers[:limit]}
+
+    async def search_listings(self, query: str, limit: int = 10) -> List[Dict]:
+        """Raw, unfiltered Yahoo search hits with the long name (used to link
+        the listings of one company). Raises httpx errors."""
+        params = {"q": query, "quotesCount": limit, "newsCount": 0, "listsCount": 0}
+        response = await self.client.get(
+            self.SEARCH_URL, params=params, headers=self.HEADERS
+        )
+        response.raise_for_status()
+        return [
+            {
+                "symbol": (q.get("symbol") or "").upper(),
+                "exchange": q.get("exchange"),
+                "exchange_name": q.get("exchDisp"),
+                "quote_type": (q.get("quoteType") or "").upper(),
+                "long_name": q.get("longname"),
+            }
+            for q in response.json().get("quotes", [])
+            if q.get("symbol")
+        ]
 
     async def search(self, query: str, limit: int = 10) -> List[Dict]:
         """Search for assets by name or symbol."""

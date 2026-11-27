@@ -64,3 +64,202 @@ def test_listings_cascade_with_company_and_are_ordered(db_session):
     db_session.delete(c)
     db_session.commit()
     assert db_session.query(CompanyListing).count() == 0
+
+
+# ---------------------------------------------------------------- link_symbol
+import httpx
+
+from app.models.asset import AssetType
+from app.providers.yahoo import YahooFinanceProvider
+from app.services.company_links import link_symbol, relink_all
+from tests import factories
+
+TEVA_NAME = "Teva Pharmaceutical Industries Limited"
+
+
+def _row(symbol, exchange="NYQ", name=TEVA_NAME, qtype="EQUITY", disp="NYSE"):
+    return {"symbol": symbol, "exchange": exchange, "exchange_name": disp,
+            "quote_type": qtype, "long_name": name}
+
+
+TEVA_ROWS = [
+    _row("TEVA"),
+    _row("TEVA.TA", "TLV", disp="Tel Aviv"),
+    _row("TEVA241220C00010000", "OPR", qtype="OPTION"),
+    _row("LFIN11.SA", "SAO", name="Other Company"),
+]
+
+
+class FakeYahoo:
+    def __init__(self, metas=None, rows=None, fail=False):
+        self.metas = metas if metas is not None else {
+            "TEVA.TA": {"currency": "ILS", "exchangeName": "TLV",
+                        "fullExchangeName": "Tel Aviv", "longName": TEVA_NAME},
+            "TEVA": {"currency": "USD", "exchangeName": "NYQ",
+                     "fullExchangeName": "NYSE", "longName": TEVA_NAME},
+        }
+        self.rows = TEVA_ROWS if rows is None else rows
+        self.fail = fail
+        self.queries = []
+
+    async def get_chart_meta(self, symbol):
+        if self.fail:
+            raise httpx.ConnectError("boom")
+        return self.metas.get(symbol)
+
+    async def search_listings(self, query, limit=10):
+        if self.fail:
+            raise httpx.ConnectError("boom")
+        self.queries.append(query)
+        return list(self.rows)
+
+    async def close(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_links_exact_long_name_across_venues(db_session):
+    r = await link_symbol(db_session, "TEVA.TA", provider=FakeYahoo())
+    assert r.status == "linked" and sorted(r.symbols) == ["TEVA", "TEVA.TA"]
+    assert r.company_name == TEVA_NAME
+    assert db_session.query(CompanyListing).count() == 2
+    assert db_session.query(Company).count() == 1
+    own = db_session.query(CompanyListing).filter_by(symbol="TEVA.TA").one()
+    assert (own.exchange, own.exchange_name, own.currency) == ("TLV", "Tel Aviv", "ILS")
+    other = db_session.query(CompanyListing).filter_by(symbol="TEVA").one()
+    assert other.currency is None
+
+
+@pytest.mark.asyncio
+async def test_searches_base_ticker_and_long_name(db_session):
+    fake = FakeYahoo()
+    await link_symbol(db_session, "TEVA.TA", provider=fake)
+    assert fake.queries == ["TEVA", TEVA_NAME]
+
+
+@pytest.mark.asyncio
+async def test_own_symbol_included_even_if_search_omits_it_and_dupes_merged(db_session):
+    rows = [_row("TEVA"), _row("TEVA"), _row("teva")]  # TEVA.TA missing; TEVA repeated
+    r = await link_symbol(db_session, "TEVA.TA", provider=FakeYahoo(rows=rows))
+    assert r.status == "linked" and sorted(r.symbols) == ["TEVA", "TEVA.TA"]
+    assert db_session.query(CompanyListing).count() == 2
+
+
+@pytest.mark.asyncio
+async def test_unknown_venue_and_etf_rows_dropped(db_session):
+    rows = [
+        _row("TEVA"),
+        _row("TEVA.DE", "GER", qtype="ETF"),
+        _row("TEVAF", "PNK"),  # OTC: not in VENUE_REGION
+        _row("TEVA.F", "FRA"),  # minor German venue
+    ]
+    r = await link_symbol(db_session, "TEVA.TA", provider=FakeYahoo(rows=rows))
+    assert sorted(r.symbols) == ["TEVA", "TEVA.TA"]
+
+
+@pytest.mark.asyncio
+async def test_single_listing_is_no_match_and_writes_nothing(db_session):
+    r = await link_symbol(db_session, "TEVA.TA", provider=FakeYahoo(rows=[]))
+    assert r.status == "no_match"
+    assert db_session.query(Company).count() == 0
+    assert db_session.query(CompanyListing).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_no_long_name(db_session):
+    fake = FakeYahoo(metas={"TEVA.TA": {"currency": "ILS"}})
+    assert (await link_symbol(db_session, "TEVA.TA", provider=fake)).status == "no_long_name"
+    assert (await link_symbol(db_session, "NOPE", provider=fake)).status == "no_long_name"
+
+
+@pytest.mark.asyncio
+async def test_excluded_symbol_not_added(db_session):
+    db_session.add(CompanyLinkExclusion(name_key=name_key(TEVA_NAME), symbol="TEVA"))
+    db_session.commit()
+    r = await link_symbol(db_session, "TEVA.TA", provider=FakeYahoo())
+    assert r.status == "no_match"
+    assert db_session.query(CompanyListing).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_own_symbol_excluded_is_not_added(db_session):
+    db_session.add(CompanyLinkExclusion(name_key=name_key(TEVA_NAME), symbol="TEVA.TA"))
+    db_session.commit()
+    rows = TEVA_ROWS + [_row("TEVA.L", "LSE", disp="London")]
+    r = await link_symbol(db_session, "TEVA.TA", provider=FakeYahoo(rows=rows))
+    assert sorted(r.symbols) == ["TEVA", "TEVA.L"]
+
+
+@pytest.mark.asyncio
+async def test_symbol_in_other_company_stays_put(db_session):
+    other = Company(name="Other", name_key="other")
+    db_session.add(other)
+    db_session.commit()
+    db_session.add(CompanyListing(company_id=other.id, symbol="TEVA"))
+    db_session.commit()
+    r = await link_symbol(db_session, "TEVA.TA", provider=FakeYahoo())
+    assert r.status == "no_match"
+    assert db_session.query(CompanyListing).filter_by(symbol="TEVA").one().company_id == other.id
+    assert db_session.query(Company).count() == 1
+
+
+@pytest.mark.asyncio
+async def test_yahoo_error_returns_error_and_does_not_raise(db_session):
+    r = await link_symbol(db_session, "TEVA.TA", provider=FakeYahoo(fail=True))
+    assert r.status == "error"
+    assert db_session.query(Company).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_apply_false_writes_nothing(db_session):
+    r = await link_symbol(db_session, "TEVA.TA", provider=FakeYahoo(), apply=False)
+    assert r.status == "linked" and sorted(r.symbols) == ["TEVA", "TEVA.TA"]
+    assert db_session.query(Company).count() == 0
+    assert db_session.query(CompanyListing).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_rerun_is_idempotent_and_from_other_listing(db_session):
+    await link_symbol(db_session, "TEVA.TA", provider=FakeYahoo())
+    r = await link_symbol(db_session, "TEVA", provider=FakeYahoo())
+    assert r.status == "linked" and sorted(r.symbols) == ["TEVA", "TEVA.TA"]
+    assert db_session.query(Company).count() == 1
+    assert db_session.query(CompanyListing).count() == 2
+
+
+@pytest.mark.asyncio
+async def test_relink_all_counts_stocks_only(db_session):
+    for sym, typ in [("TEVA.TA", AssetType.STOCK), ("AAPL", AssetType.STOCK),
+                     ("BTC", AssetType.CRYPTO), ("VOO", AssetType.ETF)]:
+        a = factories.make_asset(db_session, symbol=sym)
+        a.asset_type = typ
+        db_session.commit()
+    seen = []
+    counts = await relink_all(
+        db_session, provider=FakeYahoo(), on_result=lambda s, r: seen.append(s)
+    )
+    assert counts == {"linked": 1, "no_match": 0, "no_long_name": 1, "error": 0}
+    assert seen == ["AAPL", "TEVA.TA"]
+
+
+@pytest.mark.asyncio
+async def test_get_chart_meta_returns_long_name():
+    body = {"chart": {"result": [{"meta": {"currency": "ILA", "longName": TEVA_NAME}}]}}
+    p = YahooFinanceProvider()
+    p.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=body)))
+    assert (await p.get_chart_meta("TEVA.TA"))["longName"] == TEVA_NAME
+
+
+@pytest.mark.asyncio
+async def test_search_listings_is_raw_and_keeps_long_name():
+    body = {"quotes": [
+        {"symbol": "teva", "exchange": "NYQ", "exchDisp": "NYSE", "quoteType": "EQUITY", "longname": TEVA_NAME},
+        {"symbol": "X", "exchange": "OPR", "quoteType": "OPTION"},
+        {"exchange": "NYQ"},
+    ]}
+    p = YahooFinanceProvider()
+    p.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=body)))
+    rows = await p.search_listings("TEVA")
+    assert rows[0] == {"symbol": "TEVA", "exchange": "NYQ", "exchange_name": "NYSE",
+                       "quote_type": "EQUITY", "long_name": TEVA_NAME}
+    assert len(rows) == 2 and rows[1]["quote_type"] == "OPTION"
