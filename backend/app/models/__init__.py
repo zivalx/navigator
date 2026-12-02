@@ -7,6 +7,7 @@ from .alert import PriceAlert, AlertRule
 from .portfolio_snapshot import PortfolioSnapshot
 from .maintenance import MaintenanceRun
 from .job_heartbeat import JobHeartbeat
+from .company import Company, CompanyListing, CompanyLinkExclusion
 
 __all__ = [
     "Asset",
@@ -23,4 +24,7 @@ __all__ = [
     "PortfolioSnapshot",
     "MaintenanceRun",
     "JobHeartbeat",
+    "Company",
+    "CompanyListing",
+    "CompanyLinkExclusion",
 ]

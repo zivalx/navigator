@@ -61,6 +61,18 @@ def db_session():
 
 
 @pytest.fixture(autouse=True)
+def no_background_company_link(monkeypatch):
+    """POST /assets/ schedules a Yahoo company lookup after the response; keep
+    it off the network (and off the global SessionLocal) in every test. Tests
+    that exercise the scheduling patch this attribute themselves."""
+    async def _noop(symbol):
+        return None
+
+    monkeypatch.setattr("app.routers.assets.link_symbol_background", _noop)
+    monkeypatch.setattr("app.routers.alerts.link_symbol_background", _noop)
+
+
+@pytest.fixture(autouse=True)
 def no_real_notifications(monkeypatch):
     """Keep the scheduler's notification pass off the network in every test.
 

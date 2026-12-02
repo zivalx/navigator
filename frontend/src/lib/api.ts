@@ -1,4 +1,5 @@
 import type {
+  Company,
   Currency,
   IndicatorsResponse,
   PortfolioHistoryPeriod,
@@ -162,6 +163,12 @@ export const api = {
       }),
     }).then(mapPriceAlert),
   deleteAlert: (id: string) => request<void>(`/alerts/${id}`, { method: "DELETE" }),
+  getCompanies: () => request<Company[]>("/companies/"),
+  unlinkCompanyListing: (companyId: string, symbol: string) =>
+    request<void>(
+      `/companies/${encodeURIComponent(companyId)}/listings/${encodeURIComponent(symbol)}`,
+      { method: "DELETE" },
+    ),
   acknowledgeAlert: (id: string) =>
     request<RawPriceAlert>(`/alerts/${id}/acknowledge`, { method: "POST" }).then(mapPriceAlert),
 };

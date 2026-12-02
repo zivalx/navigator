@@ -5,6 +5,19 @@ from typing import List, Optional
 from pydantic import BaseModel
 
 
+class ExportedCompanyListing(BaseModel):
+    symbol: str
+    exchange: Optional[str] = None
+    exchange_name: Optional[str] = None
+    currency: Optional[str] = None
+
+
+class ExportedCompany(BaseModel):
+    company_id: str
+    name: str
+    listings: List[ExportedCompanyListing]
+
+
 class ExportedAsset(BaseModel):
     navigator_asset_id: str
     symbol: str
@@ -21,6 +34,7 @@ class ExportedAsset(BaseModel):
     cost_basis_issue: Optional[str] = None
     first_purchase_date: Optional[str] = None
     watchlists: List[str]
+    company: Optional[ExportedCompany] = None
 
 
 class PositionsExport(BaseModel):

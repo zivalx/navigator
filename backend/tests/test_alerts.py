@@ -469,3 +469,23 @@ async def test_notify_skips_alert_stamped_by_other_pass(eval_db, monkeypatch):
     await scheduler_module.notify_triggered_alerts(eval_db)
 
     assert sender.sent_ids == [first_id]
+
+
+def test_create_alert_by_new_symbol_schedules_company_link(client, monkeypatch):
+    async def fake_meta(self, symbol):
+        return {"currency": "USD", "unitFactor": 1.0, "exchangeName": "NMS",
+                "fullExchangeName": "NasdaqGS", "instrumentType": "EQUITY"}
+
+    monkeypatch.setattr(YahooFinanceProvider, "get_chart_meta", fake_meta)
+    calls = []
+
+    async def rec(symbol):
+        calls.append(symbol)
+
+    monkeypatch.setattr("app.routers.alerts.link_symbol_background", rec)
+    r = client.post("/api/alerts/", json={"symbol": "nvmi", "rule": "price_below", "threshold": 1.0})
+    assert r.status_code == 201
+    assert calls == ["NVMI"]
+    # an existing asset does not schedule again
+    client.post("/api/alerts/", json={"symbol": "NVMI", "rule": "price_above", "threshold": 2.0})
+    assert calls == ["NVMI"]

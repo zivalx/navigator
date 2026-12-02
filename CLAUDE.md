@@ -209,6 +209,14 @@ No frontend test setup was found.
   rows are converted ×0.01 by creation time.
   `POST /assets/` for stock/etf/fund derives currency/exchange/region from Yahoo (503 if
   unreachable, 422 unsupported currency). Spec: `docs/superpowers/specs/2026-11-17-tase-ils-support-design.md`.
+- **Company links** (`services/company_links.py`, tables `companies`, `company_listings`,
+  `company_link_exclusions`): stock listings with the same exact Yahoo long name (TEVA /
+  TEVA.TA) are grouped, best-effort, in a background task after `POST /api/assets/`. Unlink
+  (`DELETE /api/companies/{id}/listings/{symbol}`) is remembered in the exclusions table.
+  Backfill order after deploy (0004 runs automatically): `docker compose exec api python -m
+  scripts.link_companies` (dry run, prints symbols and company names only), then `--apply`;
+  `POST /api/companies/relink` does the same from the app. The export's optional `company`
+  field comes from these tables. Spec: `docs/superpowers/specs/2026-11-26-company-listings-design.md`.
 - Ports: backend 7000, frontend dev 7070 (not the 8000/5173 in the older docs).
 - Schema changes: add a revision under `backend/alembic/versions/` (see Migrations
   above); editing a model alone changes nothing on Postgres. SQLite tests still use
