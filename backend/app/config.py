@@ -18,6 +18,11 @@ class Settings(BaseSettings):
     # Scheduler cadence (minutes); health thresholds are 3x these
     quote_refresh_interval_minutes: int = Field(15, ge=1)
     alert_evaluation_interval_minutes: int = Field(15, ge=1)
+    # Pre-warm of the US + IL movers caches (health threshold is 3x)
+    movers_refresh_interval_minutes: int = Field(15, ge=1)
+
+    # Max simultaneous Yahoo chart requests in a multi-symbol quote fetch
+    yahoo_max_concurrency: int = Field(8, ge=1)
 
     # Database
     database_url: str = "postgresql://postgres:postgres@localhost:5432/navigator"

@@ -1,7 +1,9 @@
+import asyncio
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Dict, List, Optional
 from datetime import date, datetime, timedelta, timezone
 
+from ..config import settings
 from .base import BaseProvider
 
 
@@ -133,14 +135,22 @@ class YahooFinanceProvider(BaseProvider):
         }
 
     async def get_quotes(self, symbols: List[str]) -> Dict[str, Dict]:
-        """Get quotes for multiple symbols."""
-        results = {}
-        for symbol in symbols:
-            try:
-                results[symbol.upper()] = await self.get_quote(symbol)
-            except Exception:
-                continue
-        return results
+        """Get quotes for multiple symbols, concurrently.
+
+        In-flight requests are capped at settings.yahoo_max_concurrency.
+        Failed symbols are skipped; result order follows `symbols`.
+        """
+        semaphore = asyncio.Semaphore(max(1, settings.yahoo_max_concurrency))
+
+        async def one(symbol: str):
+            async with semaphore:
+                try:
+                    return symbol.upper(), await self.get_quote(symbol)
+                except Exception:
+                    return None
+
+        pairs = await asyncio.gather(*(one(s) for s in symbols))
+        return dict(p for p in pairs if p)
 
     async def get_historical_changes(self, symbol: str) -> Dict:
         """
@@ -250,13 +260,14 @@ class YahooFinanceProvider(BaseProvider):
         Get top gainers or losers by fetching quotes for major tickers
         and sorting by % change. Real prices, real moves.
         """
+        both = await self.get_us_movers(limit)
+        return both["gainers" if direction == "gainers" else "losers"]
+
+    async def get_us_movers(self, limit: int = 10) -> Dict[str, List[Dict]]:
+        """Gainers and losers from ONE pass over MOVER_TICKERS."""
         quotes = await self.get_quotes(self.MOVER_TICKERS)
-
-        movers = list(quotes.values())
-        reverse = direction == "gainers"
-        movers.sort(key=lambda q: q.get("changePercent", 0), reverse=reverse)
-
-        return movers[:limit]
+        movers = sorted(quotes.values(), key=lambda q: q.get("changePercent", 0), reverse=True)
+        return {"gainers": movers[:limit], "losers": movers[::-1][:limit]}
 
     async def get_il_movers(self, limit: int = 10) -> Dict[str, List[Dict]]:
         """Tel Aviv gainers and losers from one pass over IL_MOVER_NAMES.
