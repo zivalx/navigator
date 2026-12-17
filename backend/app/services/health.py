@@ -60,6 +60,8 @@ JOB_LIMITS: dict[str, tuple[timedelta, bool]] = {
     "eod_snapshot": (timedelta(hours=26), True),
     "eod_catchup": (timedelta(hours=26), True),
     "breadth_snapshot": (timedelta(hours=26), False),
+    # A stale movers pre-warm only slows the first request (stale copy / inline fetch).
+    "movers_refresh": (timedelta(minutes=POLLS_TOLERATED * settings.movers_refresh_interval_minutes), False),
 }
 LEADER_LIMIT = timedelta(minutes=3)
 LEADER_JOB = "scheduler_leader"

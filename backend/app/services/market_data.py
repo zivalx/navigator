@@ -1,3 +1,4 @@
+import asyncio
 from typing import Dict, List, Optional
 from sqlalchemy.orm import Session
 import uuid
@@ -12,6 +13,13 @@ from ..models.asset import Asset, Currency
 from ..models.price import PriceSnapshot
 
 logger = logging.getLogger(__name__)
+
+MOVERS_TTL = 1800  # fresh copy
+MOVERS_STALE_TTL = 86400  # long-lived copy served while a refresh runs
+# Single-flight state is per process (the API runs one uvicorn worker; see Dockerfile):
+# region -> the one in-flight refresh task, shared by every waiting request.
+_MOVERS_INFLIGHT: Dict[str, "asyncio.Task[bool]"] = {}
+_BACKGROUND_TASKS: set = set()  # strong refs so fire-and-forget refreshes aren't GC'd
 
 
 class MarketDataService:
@@ -189,18 +197,25 @@ class MarketDataService:
             logger.warning("could not store price snapshot for %s: %s", symbol, redact_secrets(exc))
             self.db.rollback()
 
+    async def _cache_movers(self, direction: str, data: List[Dict], region: str = "US") -> None:
+        """Write the fresh (30 min) and the long-lived stale (24 h) copy."""
+        key = f"movers:IL:{direction}" if region == "IL" else f"movers:{direction}"
+        await cache.set(key, data, ttl=MOVERS_TTL)
+        await cache.set(f"{key}:stale", data, ttl=MOVERS_STALE_TTL)
+
     async def _fetch_and_cache_movers(self) -> None:
         """
-        Fetch both gainers and losers in a single API call and cache them.
-        Alpha Vantage (1 call for both) → Polygon → Yahoo (curated fallback).
+        Fetch both gainers and losers and cache them.
+        Alpha Vantage (1 call for both) → Polygon → Yahoo (curated fallback,
+        one concurrent pass for both directions).
         """
         # Try Alpha Vantage — one call gets both gainers + losers
         if self.alphavantage:
             try:
                 both = await self.alphavantage.get_all_movers()
                 if both.get("gainers") or both.get("losers"):
-                    await cache.set("movers:gainers", both["gainers"], ttl=1800)
-                    await cache.set("movers:losers", both["losers"], ttl=1800)
+                    await self._cache_movers("gainers", both["gainers"])
+                    await self._cache_movers("losers", both["losers"])
                     return
             except Exception as e:
                 logger.warning("FALLBACK [movers]: Alpha Vantage failed (%s)", redact_secrets(e))
@@ -211,17 +226,17 @@ class MarketDataService:
                 for direction in ("gainers", "losers"):
                     result = await self.polygon.get_movers(direction, 20)
                     if result:
-                        await cache.set(f"movers:{direction}", result, ttl=1800)
+                        await self._cache_movers(direction, result)
                 return
             except Exception as e:
                 logger.warning("FALLBACK [movers]: Polygon failed (%s)", redact_secrets(e))
 
-        # Yahoo curated list as last resort
+        # Yahoo curated list as last resort: one pass feeds both directions
         try:
+            both = await self.yahoo.get_us_movers(20)
             for direction in ("gainers", "losers"):
-                result = await self.yahoo.get_movers(direction, 20)
-                if result:
-                    await cache.set(f"movers:{direction}", result, ttl=1800)
+                if both[direction]:
+                    await self._cache_movers(direction, both[direction])
             logger.warning("FALLBACK [movers]: using Yahoo curated list")
             return
         except Exception as e:
@@ -238,13 +253,46 @@ class MarketDataService:
             logger.warning("ALL PROVIDERS FAILED [movers:IL]: Yahoo failed (%s)", redact_secrets(e))
             return
         for direction in ("gainers", "losers"):
-            await cache.set(f"movers:IL:{direction}", both[direction], ttl=1800)
+            await self._cache_movers(direction, both[direction], region="IL")
+
+    async def _refresh_movers_once(self, region: str) -> bool:
+        """One fetch; never raises. True when the fresh keys were filled."""
+        try:
+            if region == "IL":
+                await self._fetch_and_cache_il_movers()
+            else:
+                await self._fetch_and_cache_movers()
+            return await cache.get(f"movers:{'IL:' if region == 'IL' else ''}gainers") is not None
+        except Exception as e:
+            logger.warning("movers refresh [%s] failed: %s", region, redact_secrets(e))
+            return False
+
+    async def refresh_movers(self, region: Optional[str] = "US") -> bool:
+        """Refresh a region's movers caches. Single-flight: concurrent callers
+        (gainers + losers requests, the scheduler job) share one fetch."""
+        key = "IL" if (region or "").upper() == "IL" else "US"
+        task = _MOVERS_INFLIGHT.get(key)
+        if task is None or task.done() or task.get_loop() is not asyncio.get_running_loop():
+            task = asyncio.ensure_future(self._refresh_movers_once(key))
+            _MOVERS_INFLIGHT[key] = task
+            task.add_done_callback(
+                lambda t, k=key: _MOVERS_INFLIGHT.get(k) is t and _MOVERS_INFLIGHT.pop(k, None)
+            )
+        return await asyncio.shield(task)
+
+    def _refresh_movers_in_background(self, region: str) -> None:
+        task = asyncio.ensure_future(self.refresh_movers(region))
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
 
     async def _get_movers(self, direction: str, limit: int, region: Optional[str] = "US") -> List[Dict]:
         """Get movers from cache, fetching if needed.
 
         region=IL scans Tel Aviv large caps; any other region keeps the
         US-market providers (cache keys unchanged for them).
+
+        Fresh miss + stale copy: serve the stale copy now and refresh in the
+        background. No stale copy: fetch inline (single-flight).
         """
         is_il = (region or "").upper() == "IL"
         cache_key = f"movers:IL:{direction}" if is_il else f"movers:{direction}"
@@ -252,11 +300,12 @@ class MarketDataService:
         if cached is not None and (cached or is_il):
             return cached[:limit]
 
-        if is_il:
-            await self._fetch_and_cache_il_movers()
-        else:
-            await self._fetch_and_cache_movers()
+        stale = await cache.get(f"{cache_key}:stale")
+        if stale is not None and (stale or is_il):
+            self._refresh_movers_in_background("IL" if is_il else "US")
+            return stale[:limit]
 
+        await self.refresh_movers("IL" if is_il else "US")
         cached = await cache.get(cache_key)
         return cached[:limit] if cached else []
 

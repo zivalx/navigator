@@ -805,6 +805,20 @@ async def quote_refresh() -> None:
         db.close()
 
 
+async def movers_refresh() -> None:
+    """Pre-warm the US and IL movers caches so the fresh keys rarely expire
+    under a user. Raises when neither region produced data (heartbeat error)."""
+    db = SessionLocal()
+    service = MarketDataService(db)
+    try:
+        results = [await service.refresh_movers(region) for region in ("US", "IL")]
+    finally:
+        await service.close()
+        db.close()
+    if not any(results):
+        raise RuntimeError("movers_refresh: no region produced data")
+
+
 async def notify_triggered_alerts(db) -> None:
     """Send Telegram messages for triggered-but-unnotified alerts.
 
@@ -993,6 +1007,15 @@ def build_scheduler(startup_at: datetime | None = None) -> AsyncIOScheduler:
         minutes=settings.quote_refresh_interval_minutes,
         id="quote_refresh",
         name="Quote Refresh",
+    )
+
+    # Movers pre-warm: refresh before the 30 min fresh TTL lapses.
+    scheduler.add_job(
+        heartbeat("movers_refresh")(movers_refresh),
+        "interval",
+        minutes=settings.movers_refresh_interval_minutes,
+        id="movers_refresh",
+        name="Movers Refresh",
     )
 
     # Price alert evaluation every alert_evaluation_interval_minutes, 30 s after
