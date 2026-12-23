@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from app.tasks import scheduler as scheduler_module
 from app.tasks.scheduler import build_scheduler
@@ -87,3 +88,15 @@ async def test_leader_startup_runs_each_step_in_order_despite_failures(db_sessio
     monkeypatch.setattr(scheduler_module.breadth_service, "ensure_breadth_warm", step("breadth"))
     await scheduler_module.leader_startup()
     assert calls == ["prices", "daily_pnl", "breadth"]
+
+
+@pytest.mark.asyncio
+async def test_missed_daily_slots_job():
+    with paused() as sched:
+        job = sched.get_job("missed_daily_slots")
+    assert job is not None
+    assert job.name == "Missed daily slots (host sleep catch-up)"
+    assert isinstance(job.trigger, IntervalTrigger)
+    assert job.trigger.interval == timedelta(minutes=15)
+    assert job.misfire_grace_time is None
+    assert job.coalesce and job.max_instances == 1

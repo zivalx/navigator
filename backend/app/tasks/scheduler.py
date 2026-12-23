@@ -44,6 +44,7 @@ from ..services import breadth as breadth_service
 from ..services.notifications import NotificationService, format_alert_message
 from ..services.log_redaction import redact_secrets
 from ..services.portfolio import PortfolioService
+from . import leader
 from .heartbeat import heartbeat
 
 logger = logging.getLogger(__name__)
@@ -890,21 +891,26 @@ async def notify_triggered_alerts(db) -> None:
 EOD_SNAPSHOT_HOUR, EOD_SNAPSHOT_MINUTE = 16, 30
 
 
-def _latest_eod_slot(now: datetime) -> datetime:
-    """The most recent 16:30 New York slot on a weekday that is not after `now`
-    (aware UTC). Holidays are not modelled."""
+def _latest_ny_weekday_slot(now: datetime, hour: int, minute: int) -> datetime:
+    """The most recent `hour:minute` New York slot on a weekday that is not
+    after `now` (aware UTC). Holidays are not modelled."""
     zone = ZoneInfo(NEW_YORK)
     local_day = now.astimezone(zone).date()
     for back in range(8):
         day = local_day - timedelta(days=back)
         if day.weekday() >= 5:
             continue
-        slot = datetime.combine(
-            day, dt_time(EOD_SNAPSHOT_HOUR, EOD_SNAPSHOT_MINUTE), tzinfo=zone
-        ).astimezone(timezone.utc)
+        slot = datetime.combine(day, dt_time(hour, minute), tzinfo=zone).astimezone(
+            timezone.utc
+        )
         if slot <= now:
             return slot
     raise AssertionError("unreachable: a weekday slot exists within 8 days")
+
+
+def _latest_eod_slot(now: datetime) -> datetime:
+    """The latest 16:30 New York weekday slot that is not after `now`."""
+    return _latest_ny_weekday_slot(now, EOD_SNAPSHOT_HOUR, EOD_SNAPSHOT_MINUTE)
 
 
 def _eod_snapshot_missed(db, now: datetime) -> bool:
@@ -941,6 +947,67 @@ async def eod_snapshot_if_missed() -> None:
             await snapshot_eod_prices(only_closed=True)
 
         await heartbeat("eod_snapshot")(startup_snapshot)()
+
+
+def _slot_not_started(
+    db, job_name: str, hour: int, minute: int, now: datetime, settle: timedelta
+) -> bool:
+    """True when a daily New York slot passed without the job even starting:
+    the US session is closed, the latest weekday `hour:minute` slot is at or
+    before `now - settle`, and the job's `last_started_at` is missing or
+    earlier than that slot. Uses `last_started_at`, not `last_success_at`, so a
+    run that failed is not retried every few minutes. Never true while the
+    session is open (intraday prices would be stored as the close)."""
+    if is_in_session("US", now):
+        return False
+    slot = _latest_ny_weekday_slot(now, hour, minute)
+    if slot > now - settle:
+        return False
+    last = (
+        db.query(JobHeartbeat.last_started_at)
+        .filter(JobHeartbeat.job_name == job_name)
+        .scalar()
+    )
+    if last is None:
+        return True
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return last < slot
+
+
+async def _run_snapshot_only_closed() -> None:
+    await snapshot_eod_prices(only_closed=True)
+
+
+async def missed_daily_slots() -> None:
+    """Periodic catch-up for daily cron slots skipped while the host slept
+    (APScheduler drops a cron run later than its 1 h grace). Each step runs
+    only if its slot never started; each is checked right before it runs.
+    Order matters: eod_snapshot first, or the catch-up would mis-fill today."""
+    if not leader.is_leader():
+        return
+    settle = timedelta(seconds=DAILY_MISFIRE_SECONDS)
+    steps = (
+        ("eod_snapshot", EOD_SNAPSHOT_HOUR, EOD_SNAPSHOT_MINUTE, _run_snapshot_only_closed),
+        ("eod_catchup", 17, 15, eod_catchup),
+        ("breadth_snapshot", 17, 0, breadth_service.compute_and_store_breadth),
+    )
+    for job_name, hour, minute, job in steps:
+        now = _utcnow()
+        db = SessionLocal()
+        try:
+            missed = _slot_not_started(db, job_name, hour, minute, now, settle)
+        finally:
+            db.close()
+        if not missed:
+            continue
+        slot = _latest_ny_weekday_slot(now, hour, minute)
+        logger.info(
+            "missed_daily_slots: %s slot %s was not run, running now",
+            job_name,
+            slot.isoformat(),
+        )
+        await heartbeat(job_name)(job)()
 
 
 async def leader_startup() -> None:
@@ -1027,6 +1094,17 @@ def build_scheduler(startup_at: datetime | None = None) -> AsyncIOScheduler:
         start_date=_utcnow() + timedelta(seconds=30),
         id="price_alert_evaluation",
         name="Price Alert Evaluation",
+    )
+
+    # Host-sleep catch-up for the three daily cron jobs. misfire_grace_time=None:
+    # run however late, once (coalesce), so it fires right when the host wakes.
+    scheduler.add_job(
+        missed_daily_slots,
+        "interval",
+        minutes=15,
+        id="missed_daily_slots",
+        name="Missed daily slots (host sleep catch-up)",
+        misfire_grace_time=None,
     )
 
     if startup_at is not None:
