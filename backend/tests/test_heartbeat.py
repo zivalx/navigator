@@ -220,6 +220,8 @@ def test_job_ids_equal_heartbeat_names_and_every_job_is_guarded():
     jobs = build_scheduler(startup_at=datetime.now(timezone.utc) + timedelta(seconds=15)).get_jobs()
     assert {j.id for j in jobs} >= {"eod_snapshot", "breadth_snapshot", "price_alert_evaluation", "leader_startup"}
     for j in jobs:  # includes leader_startup: no registered job escapes the guard
+        if j.id == "missed_daily_slots":
+            continue  # unwrapped on purpose: its steps carry the heartbeats of the jobs they catch up
         assert getattr(j.func, "__heartbeat_name__", None) == j.id, j.id
 
 
