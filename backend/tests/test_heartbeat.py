@@ -185,6 +185,10 @@ async def test_eod_snapshot_raises_when_portfolio_row_fails(eval_db, monkeypatch
     async def failing_portfolio(self, day):
         raise RuntimeError("fx missing")
 
+    async def no_fx_refresh(db):
+        return None
+
+    monkeypatch.setattr(scheduler_module, "refresh_fx_history", no_fx_refresh)
     monkeypatch.setattr(MarketDataService, "get_quote", get_quote)
     monkeypatch.setattr(scheduler_module.PortfolioService, "compute_daily_snapshot", failing_portfolio)
     with pytest.raises(RuntimeError, match="daily portfolio row failed"):

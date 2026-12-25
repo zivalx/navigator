@@ -32,6 +32,10 @@ def _setup(monkeypatch, now, quote):
     async def no_portfolio(self, day):
         return None
 
+    async def no_fx_refresh(db):
+        return None
+
+    monkeypatch.setattr(scheduler_module, "refresh_fx_history", no_fx_refresh)
     monkeypatch.setattr(scheduler_module, "_utcnow", lambda: now)
     monkeypatch.setattr(MarketDataService, "get_quote", get_quote)
     monkeypatch.setattr(scheduler_module.PortfolioService, "compute_daily_snapshot", no_portfolio)

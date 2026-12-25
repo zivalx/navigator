@@ -6,9 +6,14 @@ a JSON column purely for test purposes - no production model changes.
 """
 import os
 import sys
+import time
 from pathlib import Path
 
+import connectors
+import httpx
 import pytest
+import yfinance
+from connectors.common.guard import reset_registry
 from sqlalchemy import create_engine, ARRAY
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
@@ -30,6 +35,7 @@ def _compile_array_as_json_for_sqlite(element, compiler, **kw):
 
 
 from app.database import Base  # noqa: E402
+from tests.fake_web import FakeWeb  # noqa: E402
 # Import all models so they're registered on Base.metadata before create_all.
 from app.models import asset, holding, price, watchlist, news, alert, portfolio_snapshot, maintenance, job_heartbeat  # noqa: E402,F401
 
@@ -58,6 +64,77 @@ def db_session():
         session.close()
         Base.metadata.drop_all(bind=engine)
         engine.dispose()
+
+
+class NetworkGuard:
+    """What a test tried to fetch from the real network."""
+
+    def __init__(self):
+        self.blocked: list[str] = []
+
+    def block(self, target: str):
+        self.blocked.append(target)
+        raise RuntimeError(f"live network in tests: {target}")
+
+
+@pytest.fixture(autouse=True)
+def _source_guard_isolation(monkeypatch):
+    """Fresh connector breakers and pacer, instant waits, no live network.
+
+    A blocked call fails the test at teardown even if the code under test
+    swallowed the error.
+    """
+    reset_registry()
+    guard = NetworkGuard()
+
+    async def async_transport(self, request):
+        guard.block(str(request.url))
+
+    def sync_transport(self, request):
+        guard.block(str(request.url))
+
+    def download(*args, **kwargs):
+        guard.block(f"yfinance.download {args or kwargs.get('tickers')}")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", async_transport)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", sync_transport)
+    monkeypatch.setattr(yfinance, "download", download)
+
+    # The pacer waits until its clock says so, so a sleep that only returned
+    # would spin in real time. Sleeping advances the pacer's clock instead.
+    slept = [0.0]
+    real_init = connectors.SourceClient.__init__
+
+    async def instant_sleep(seconds):
+        slept[0] += seconds
+
+    def init(self, *args, **kwargs):
+        kwargs.setdefault("sleep", instant_sleep)
+        real_init(self, *args, **kwargs)
+        self._pacer._clock = lambda: time.monotonic() + slept[0]
+
+    monkeypatch.setattr(connectors.SourceClient, "__init__", init)
+
+    yield guard
+
+    assert not guard.blocked, f"test reached for the live network: {guard.blocked}"
+
+
+@pytest.fixture()
+def network_guard(_source_guard_isolation):
+    return _source_guard_isolation
+
+
+@pytest.fixture()
+def web(monkeypatch):
+    """Fake HTTP for every `httpx.AsyncClient`; see `FakeWeb.route`."""
+    fake = FakeWeb()
+
+    async def send(client, request, **kwargs):
+        return fake.respond(request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    return fake
 
 
 @pytest.fixture(autouse=True)
