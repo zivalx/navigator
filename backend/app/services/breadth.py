@@ -10,6 +10,7 @@ only ever reads the cached result (see get_cached_breadth).
 """
 
 import logging
+import math
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -63,7 +64,9 @@ def _closes_frame(closes: Dict[str, Dict[date, float]]) -> pd.DataFrame:
     return frame.sort_index()
 
 
-def compute_breadth_from_closes(closes: pd.DataFrame) -> Dict[str, Dict[str, Optional[float]]]:
+def compute_breadth_from_closes(
+    closes: pd.DataFrame, *, min_members: int = 0
+) -> Dict[str, Dict[str, Optional[float]]]:
     """
     Compute % of constituents above their 50-day (s5fi) and 200-day (s5th)
     SMA, for the latest and previous trading day.
@@ -72,6 +75,7 @@ def compute_breadth_from_closes(closes: pd.DataFrame) -> Dict[str, Dict[str, Opt
     in ascending chronological order. Symbols with insufficient history for
     a given window are naturally excluded from that window's percentage
     (their rolling SMA is NaN) rather than failing the whole computation.
+    A figure over fewer than `min_members` symbols is None.
     """
     if closes.empty or len(closes) < 2:
         raise ValueError("Not enough price history to compute breadth")
@@ -82,7 +86,7 @@ def compute_breadth_from_closes(closes: pd.DataFrame) -> Dict[str, Dict[str, Opt
     def pct_above(price_row: pd.Series, sma_row: pd.Series) -> Optional[float]:
         valid = price_row.notna() & sma_row.notna()
         total = int(valid.sum())
-        if total == 0:
+        if total == 0 or total < min_members:
             return None
         above = int((price_row[valid] > sma_row[valid]).sum())
         return round(above / total * 100, 2)
@@ -141,7 +145,12 @@ async def compute_and_store_breadth() -> None:
                 what="breadth closes on the latest days",
             )
 
-        results = compute_breadth_from_closes(closes)
+        # A date only a few symbols have puts a NaN in everyone else's rolling
+        # window, which would leave those few to decide the figure.
+        min_members = math.ceil(round(BREADTH_MIN_FRACTION * len(symbols), 9))
+        closes = closes[closes.count(axis=1) >= min_members]
+
+        results = compute_breadth_from_closes(closes, min_members=min_members)
         empty = [key for key, values in results.items() if values["value"] is None]
         if empty:
             raise connectors.Incomplete(
