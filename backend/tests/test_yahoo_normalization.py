@@ -153,7 +153,8 @@ async def test_provider_timestamps_are_aware_utc(web):
               json={"bitcoin": {"usd": 100.0, "usd_24h_change": 1.0, "usd_24h_vol": 5}})
     cg = CoinGeckoProvider()
     web.route("api.polygon.io", "/v2/aggs/ticker/AAPL/prev",
-              json={"status": "OK", "results": [{"c": 2.0, "o": 1.0, "t": 1763740800000}]})
+              json={"status": "OK", "results": [
+                  {"c": 2.0, "o": 1.0, "h": 2.0, "l": 1.0, "v": 5, "t": 1763740800000}]})
     pg = PolygonProvider(api_key="k")
     web.route("finnhub.io", "/api/v1/quote",
               json={"c": 2.0, "d": 1.0, "dp": 1.0, "t": 1763740800})

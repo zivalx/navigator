@@ -1,113 +1,56 @@
-from typing import Dict, List
+"""CoinGecko crypto quotes (no API key needed), as an adapter over `connectors.coingecko`.
+
+Connector errors (`connectors.SourceError` subclasses) propagate.
+"""
 from datetime import datetime, timezone
-from .base import BaseProvider
+from typing import Dict, Optional
+
+from connectors import BadData
+from connectors.coingecko import COIN_IDS, CoinGeckoClient, coin_id
 
 
-class CoinGeckoProvider(BaseProvider):
-    """CoinGecko crypto data provider (no API key needed for basic usage)."""
+class CoinGeckoProvider:
+    """CoinGecko crypto data provider."""
 
-    BASE_URL = "https://api.coingecko.com/api/v3"
+    def __init__(self, client: Optional[CoinGeckoClient] = None):
+        self._client = client
+        self._owns_client = client is None
 
-    # Map common crypto symbols to CoinGecko IDs
-    SYMBOL_MAP = {
-        "BTC": "bitcoin",
-        "ETH": "ethereum",
-        "USDT": "tether",
-        "BNB": "binancecoin",
-        "SOL": "solana",
-        "XRP": "ripple",
-        "ADA": "cardano",
-        "DOGE": "dogecoin",
-        "AVAX": "avalanche-2",
-        "DOT": "polkadot",
-        "MATIC": "matic-network",
-        "LTC": "litecoin",
-        "LINK": "chainlink",
-        "UNI": "uniswap",
-        "ATOM": "cosmos",
-    }
+    @property
+    def client(self) -> CoinGeckoClient:
+        """The connector client; the default one is built on first use."""
+        if self._client is None:
+            self._client = CoinGeckoClient()
+        return self._client
+
+    async def close(self):
+        """Close the connector client if this provider built it."""
+        if self._owns_client and self._client is not None:
+            await self._client.aclose()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        await self.close()
 
     def supports_symbol(self, symbol: str, asset_type: str = "stock") -> bool:
         """CoinGecko only supports crypto."""
-        return asset_type == "crypto" and symbol.upper() in self.SYMBOL_MAP
-
-    def _get_coin_id(self, symbol: str) -> str:
-        """Convert symbol to CoinGecko coin ID."""
-        return self.SYMBOL_MAP.get(symbol.upper(), symbol.lower())
+        return asset_type == "crypto" and symbol.upper() in COIN_IDS
 
     async def get_quote(self, symbol: str) -> Dict:
-        """Get crypto quote from CoinGecko."""
-        try:
-            coin_id = self._get_coin_id(symbol)
-            url = f"{self.BASE_URL}/simple/price"
-            params = {
-                "ids": coin_id,
-                "vs_currencies": "usd",
-                "include_24hr_change": "true",
-                "include_24hr_vol": "true",
-            }
-
-            response = await self.client.get(url, params=params)
-            response.raise_for_status()
-            data = response.json()
-
-            if coin_id in data:
-                coin_data = data[coin_id]
-                price = coin_data.get("usd", 0)
-                change_percent = coin_data.get("usd_24h_change", 0)
-                change = price * (change_percent / 100)
-
-                return {
-                    "symbol": symbol.upper(),
-                    "price": price,
-                    "change": round(change, 2),
-                    "changePercent": round(change_percent, 2),
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "currency": "USD",
-                    "volume24h": coin_data.get("usd_24h_vol", 0),
-                }
-            else:
-                raise ValueError(f"No data for {symbol}")
-
-        except Exception as e:
-            raise ValueError(f"CoinGecko API error: {str(e)}")
-
-    async def get_quotes(self, symbols: List[str]) -> Dict[str, Dict]:
-        """Get quotes for multiple crypto symbols."""
-        try:
-            coin_ids = [self._get_coin_id(s) for s in symbols]
-            url = f"{self.BASE_URL}/simple/price"
-            params = {
-                "ids": ",".join(coin_ids),
-                "vs_currencies": "usd",
-                "include_24hr_change": "true",
-                "include_24hr_vol": "true",
-            }
-
-            response = await self.client.get(url, params=params)
-            response.raise_for_status()
-            data = response.json()
-
-            results = {}
-            for symbol in symbols:
-                coin_id = self._get_coin_id(symbol)
-                if coin_id in data:
-                    coin_data = data[coin_id]
-                    price = coin_data.get("usd", 0)
-                    change_percent = coin_data.get("usd_24h_change", 0)
-                    change = price * (change_percent / 100)
-
-                    results[symbol.upper()] = {
-                        "symbol": symbol.upper(),
-                        "price": price,
-                        "change": round(change, 2),
-                        "changePercent": round(change_percent, 2),
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                        "currency": "USD",
-                        "volume24h": coin_data.get("usd_24h_vol", 0),
-                    }
-
-            return results
-
-        except Exception:
-            return {}
+        """USD quote. No positive price raises `connectors.BadData`."""
+        wanted = coin_id(symbol)
+        coin = (await self.client.get_prices([wanted])).get(wanted)
+        if coin is None or coin.price <= 0:
+            raise BadData("coingecko: no usable price", source="coingecko")
+        change_percent = coin.change_24h_pct or 0
+        return {
+            "symbol": symbol.upper(),
+            "price": coin.price,
+            "change": round(coin.price * (change_percent / 100), 2),
+            "changePercent": round(change_percent, 2),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "currency": "USD",
+            "volume24h": coin.volume_24h or 0,
+        }

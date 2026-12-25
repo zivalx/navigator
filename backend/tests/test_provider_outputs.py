@@ -5,6 +5,7 @@ query string is built.
 """
 from datetime import date, datetime, timezone
 
+import connectors
 import pytest
 
 from app.providers.alphavantage import AlphaVantageProvider
@@ -369,6 +370,79 @@ async def test_alphavantage_movers(web):
             "changePercent": -9.38, "volume": 700, "source": "alphavantage",
         }],
     }
+
+
+@pytest.mark.asyncio
+async def test_polygon_movers_skip_missing_close(web):
+    no_close = _snapshot("NOC", 5.0, 4.0, 1)
+    del no_close["day"]["c"]
+    web.route(
+        POLYGON_HOST, "/v2/snapshot/locale/us/markets/stocks/gainers",
+        json={"status": "OK", "tickers": [
+            no_close,
+            _snapshot("ZER", 0, 4.0, 1),
+            _snapshot("SUB", 0.001, 0.002, 1),  # rounds to 0.0
+            _snapshot("UPP", 12.5, 10.0, 500),
+        ]},
+    )
+
+    async with PolygonProvider(api_key="k") as provider:
+        gainers = await provider.get_movers("gainers", 1)
+
+    # The limit counts usable tickers only.
+    assert [m["symbol"] for m in gainers] == ["UPP"]
+
+
+@pytest.mark.asyncio
+async def test_alphavantage_movers_skip_zero_price(web):
+    def mover(ticker, price):
+        return {"ticker": ticker, "price": price, "change_amount": "0.1",
+                "change_percentage": "1%", "volume": "5"}
+
+    web.route(
+        "www.alphavantage.co", "/query",
+        json={"top_gainers": [mover("ZER", "0.0"), mover("UPP", "2.0")],
+              "top_losers": [mover("SUB", "0.0012")]},
+    )
+
+    async with AlphaVantageProvider(api_key="k") as provider:
+        movers = await provider.get_all_movers()
+
+    assert [m["symbol"] for m in movers["gainers"]] == ["UPP"]
+    assert movers["losers"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider, symbol, host, path, payload", [
+    (CoinGeckoProvider(), "BTC", "api.coingecko.com", "/api/v3/simple/price",
+     {"bitcoin": {"usd": 0}}),
+    (CoinGeckoProvider(), "BTC", "api.coingecko.com", "/api/v3/simple/price", {}),
+    (PolygonProvider(api_key="k"), "AAPL", POLYGON_HOST, "/v2/aggs/ticker/AAPL/prev",
+     {"status": "OK", "results": [
+         {"o": 1.0, "h": 1.0, "l": 0, "c": 0, "v": 1, "t": 1766005200000}]}),
+    (FinnhubProvider(api_key="k"), "F", "finnhub.io", "/api/v1/quote",
+     {"c": -1.0, "t": MARKET_TIME}),
+])
+async def test_quote_without_a_positive_price_is_bad_data(
+    web, provider, symbol, host, path, payload
+):
+    web.route(host, path, json=payload)
+
+    async with provider:
+        with pytest.raises(connectors.BadData):
+            await provider.get_quote(symbol)
+
+
+@pytest.mark.asyncio
+async def test_finnhub_missing_change_is_zero(web):
+    web.route("finnhub.io", "/api/v1/quote",
+              json={"c": 10.0, "d": None, "dp": None, "t": MARKET_TIME})
+
+    async with FinnhubProvider(api_key="k") as provider:
+        quote = await provider.get_quote("F")
+
+    assert (quote["change"], quote["changePercent"], quote["high"],
+            quote["previousClose"]) == (0, 0, 0, 0)
 
 
 @pytest.mark.asyncio

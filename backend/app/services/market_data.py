@@ -223,11 +223,15 @@ class MarketDataService:
         # Try Polygon for each direction
         if self.polygon:
             try:
+                found = False
                 for direction in ("gainers", "losers"):
                     result = await self.polygon.get_movers(direction, 20)
                     if result:
                         await self._cache_movers(direction, result)
-                return
+                        found = True
+                # Before the open no ticker has a day close: ask the next one.
+                if found:
+                    return
             except Exception as e:
                 logger.warning("FALLBACK [movers]: Polygon failed (%s)", redact_secrets(e))
 

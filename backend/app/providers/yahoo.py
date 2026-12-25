@@ -20,7 +20,6 @@ from connectors.yahoo import (
 )
 
 from ..config import settings
-from .base import BaseProvider
 
 _SEARCH_TYPES = {
     "EQUITY": "stock",
@@ -53,7 +52,7 @@ def _quote_dict(symbol: str, q: Quote) -> Dict:
     }
 
 
-class YahooFinanceProvider(BaseProvider):
+class YahooFinanceProvider:
     """Yahoo Finance provider — free, no API key required."""
 
     # Major US tickers to scan for movers (S&P 100 subset + popular names)
@@ -90,8 +89,6 @@ class YahooFinanceProvider(BaseProvider):
     }
 
     def __init__(self, client: Optional[YahooClient] = None):
-        # No BaseProvider.__init__: this provider has no httpx client of its own.
-        self.api_key = None
         self._client = client
         self._owns_client = client is None
 
@@ -111,6 +108,12 @@ class YahooFinanceProvider(BaseProvider):
         """Close the connector client if this provider built it."""
         if self._owns_client and self._client is not None:
             await self._client.aclose()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        await self.close()
 
     def supports_symbol(self, symbol: str, asset_type: str = "stock") -> bool:
         """Yahoo supports stocks, ETFs, indices — everything except crypto (use CoinGecko)."""
