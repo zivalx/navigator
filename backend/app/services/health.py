@@ -11,6 +11,7 @@ from typing import NamedTuple
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Literal, Optional
 
+from connectors import SourceStatus
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -20,7 +21,9 @@ from ..models.alert import PriceAlert
 from ..models.asset import Asset
 from ..models.job_heartbeat import JobHeartbeat
 from ..models.price import PriceSnapshot
+from ..models.source_status import SourceStatusRow
 from ..schema_version import db_revision, head_revision
+from ..source_store import row_to_status
 from .log_redaction import redact_secrets
 from .portfolio import _ensure_aware
 from .sessions import (
@@ -310,7 +313,38 @@ class _Budget:
         return _monotonic() >= self.deadline
 
 
-def deep_checks(db: Session, now: datetime, budget_seconds: float = DEEP_BUDGET_SECONDS) -> dict[str, Check]:
+def load_source_statuses(db: Session, now: datetime) -> list[SourceStatus]:
+    """Every stored source with its state as of `now`, sorted by name."""
+    rows = db.query(SourceStatusRow).order_by(SourceStatusRow.source).all()
+    return [row_to_status(row).refreshed(now) for row in rows]
+
+
+def _source_check(status: SourceStatus, now: datetime) -> Check:
+    """Ages and the failure class only: never `last_error`."""
+    critical = status.source in settings.critical_sources_set
+    state = status.state.value
+    if state == "cooling_down":
+        detail = f"cooling down, {_age(status.cooldown_until - now)} left after {status.last_failure_class}"
+    elif state == "down":
+        detail = (
+            f"down, {status.consecutive_failures} failure(s), "
+            f"last {status.last_failure_class} {_age(now - status.last_failure_at)} ago"
+        )
+    elif status.last_success_at is not None:
+        detail = f"ok, last success {_age(now - status.last_success_at)} ago"
+    else:
+        detail = "ok, no success yet"
+    return Check(state == "ok", detail, critical)
+
+
+def deep_checks(
+    db: Session,
+    now: datetime,
+    budget_seconds: float = DEEP_BUDGET_SECONDS,
+    sources: Optional[list[SourceStatus]] = None,
+) -> dict[str, Check]:
+    """The fixed checks, then one `source_<name>` per stored source. The statuses
+    read are also appended to `sources`, so the caller needs no second query."""
     keys = (
         ["db", "migrations", "scheduler_leader"]
         + [f"job_{n}" for n in JOB_LIMITS]
@@ -373,7 +407,18 @@ def deep_checks(db: Session, now: datetime, budget_seconds: float = DEEP_BUDGET_
             _rollback(db)
             for k in price_keys:
                 out[k] = Check(False, "check failed")
-    return {k: out[k] for k in keys}
+    result = {k: out[k] for k in keys}
+
+    if not budget.spent():
+        try:
+            statuses = load_source_statuses(db, now)
+            result.update({f"source_{s.source}": _source_check(s, now) for s in statuses})
+            if sources is not None:
+                sources.extend(statuses)
+        except Exception as e:  # noqa: BLE001
+            _log_failure("source status read failed", e)
+            _rollback(db)
+    return result
 
 
 def overall_status(checks: dict[str, Check]) -> Status:

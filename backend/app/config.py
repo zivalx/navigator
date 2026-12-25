@@ -23,6 +23,10 @@ class Settings(BaseSettings):
 
     # Max simultaneous Yahoo chart requests in a multi-symbol quote fetch
     yahoo_max_concurrency: int = Field(8, ge=1)
+    yahoo_requests_per_second: float = Field(8.0, gt=0)
+
+    # Comma-separated source names whose failure makes /health/deep `down`
+    critical_sources: str = ""
 
     # Database
     database_url: str = "postgresql://postgres:postgres@localhost:5432/navigator"
@@ -61,6 +65,10 @@ class Settings(BaseSettings):
     @property
     def cors_origins_list(self) -> List[str]:
         return [origin.strip() for origin in self.cors_origins.split(",")]
+
+    @property
+    def critical_sources_set(self) -> set[str]:
+        return {name.strip() for name in self.critical_sources.split(",") if name.strip()}
 
     class Config:
         env_file = ".env"

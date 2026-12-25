@@ -8,6 +8,7 @@ from .portfolio_snapshot import PortfolioSnapshot
 from .maintenance import MaintenanceRun
 from .job_heartbeat import JobHeartbeat
 from .company import Company, CompanyListing, CompanyLinkExclusion
+from .source_status import SourceStatusRow
 
 __all__ = [
     "Asset",
@@ -27,4 +28,5 @@ __all__ = [
     "Company",
     "CompanyListing",
     "CompanyLinkExclusion",
+    "SourceStatusRow",
 ]

@@ -6,6 +6,7 @@ from .cache import cache
 from .database import init_db
 from .tasks import leader as scheduler_leader
 from .logging_config import configure_logging
+from .source_store import configure_sources
 
 configure_logging()
 
@@ -18,6 +19,7 @@ async def lifespan(app: FastAPI):
 
     # Initialize database
     init_db()
+    configure_sources()
     print("✅ Database initialized")
 
     # Connect to Redis
