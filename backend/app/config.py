@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     yahoo_max_concurrency: int = Field(8, ge=1)
     yahoo_requests_per_second: float = Field(8.0, gt=0)
 
+    # Longest a quote waits on one non-Yahoo provider (pacing queue included)
+    # before the next in the chain is asked
+    provider_wait_seconds: float = Field(5.0, gt=0)
+
     # Comma-separated source names whose failure makes /health/deep `down`
     critical_sources: str = ""
 

@@ -22,6 +22,19 @@ _MOVERS_INFLIGHT: Dict[str, "asyncio.Task[bool]"] = {}
 _BACKGROUND_TASKS: set = set()  # strong refs so fire-and-forget refreshes aren't GC'd
 
 
+async def _bounded(call):
+    """Await a paced provider's quote for `provider_wait_seconds` at most: the
+    free-tier rates queue callers with no limit of their own."""
+    return await asyncio.wait_for(call, timeout=settings.provider_wait_seconds)
+
+
+def _reason(error: Exception) -> str:
+    # A timeout has no message of its own.
+    if isinstance(error, asyncio.TimeoutError):
+        return "TimeoutError"
+    return redact_secrets(error)
+
+
 class MarketDataService:
     """Service for fetching market data with provider fallback and caching."""
 
@@ -74,10 +87,10 @@ class MarketDataService:
         # Try crypto provider for crypto assets
         if asset_type == "crypto":
             try:
-                quote = await self.coingecko.get_quote(symbol)
+                quote = await _bounded(self.coingecko.get_quote(symbol))
                 provider_used = "coingecko"
             except Exception as e:
-                errors.append(f"CoinGecko: {redact_secrets(e)}")
+                errors.append(f"CoinGecko: {_reason(e)}")
             if not quote:
                 # Yahoo crypto pair; the quote keeps the caller's symbol.
                 yahoo_symbol = symbol.upper() if "-" in symbol else f"{symbol.upper()}-USD"
@@ -99,20 +112,20 @@ class MarketDataService:
         # Try Polygon if configured (higher rate limits / more data)
         if not quote and asset_type in ["stock", "etf"] and self.polygon and usd_fallbacks_ok:
             try:
-                quote = await self.polygon.get_quote(symbol)
+                quote = await _bounded(self.polygon.get_quote(symbol))
                 provider_used = "polygon"
                 logger.warning("FALLBACK [%s]: Yahoo failed, using Polygon. Errors: %s", symbol, "; ".join(errors))
             except Exception as e:
-                errors.append(f"Polygon: {redact_secrets(e)}")
+                errors.append(f"Polygon: {_reason(e)}")
 
         # Try Finnhub as last resort
         if not quote and self.finnhub and usd_fallbacks_ok:
             try:
-                quote = await self.finnhub.get_quote(symbol)
+                quote = await _bounded(self.finnhub.get_quote(symbol))
                 provider_used = "finnhub"
                 logger.warning("FALLBACK [%s]: upstream providers failed, using Finnhub. Errors: %s", symbol, "; ".join(errors))
             except Exception as e:
-                errors.append(f"Finnhub: {redact_secrets(e)}")
+                errors.append(f"Finnhub: {_reason(e)}")
 
         if quote:
             quote["source"] = provider_used
