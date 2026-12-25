@@ -76,8 +76,9 @@ dev setups, but 7070 is what's actually wired up.
 All API keys are optional — the app works keyless using Yahoo Finance (quotes,
 indices, search, movers) and CoinGecko (crypto) as the no-key defaults. Keys add
 fallback providers / features, none are required to run:
-- `POLYGON_API_KEY`, `FINNHUB_API_KEY`, `ALPHA_VANTAGE_API_KEY` — stock/ETF quote and
-  movers fallbacks behind Yahoo
+- `POLYGON_API_KEY` — stock/ETF quote fallback after Yahoo, and US movers after Alpha Vantage
+- `FINNHUB_API_KEY` — last live quote fallback (see the fallback chains below); no movers
+- `ALPHA_VANTAGE_API_KEY` — first US movers source only; no quotes
 - `MARKETAUX_API_KEY` — news with sentiment (news router degrades without it)
 - `EXCHANGERATE_API_KEY` — live FX fallback behind Yahoo `{CCY}=X` (keyless v4 tier used without it)
 - `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` — reserved for future AI features, not yet wired into any router/service
@@ -116,9 +117,12 @@ for defaults.
   CoinGecko, Polygon and Finnhub quote call in the fallback chain is bounded by
   `PROVIDER_WAIT_SECONDS`.
 - **Provider fallback chains** live in `services/market_data.py`: crypto tries
-  CoinGecko then Yahoo `<SYM>-USD`; stocks/ETFs try Yahoo, then Polygon, then Finnhub
-  (Polygon and Finnhub only for USD-listed assets). DB price snapshots are the last-resort
-  fallback. US movers try Alpha Vantage, then Polygon (each counts only with both lists
+  CoinGecko then Yahoo `<SYM>-USD`; stocks/ETFs/indices try Yahoo; stocks/ETFs (not
+  indices) then try Polygon. Finnhub is the last live provider for every asset type,
+  crypto and indices included (for funds it is the only one). Polygon and Finnhub are
+  used only when the asset is USD-listed or unknown (no asset row). Known gap: Finnhub is
+  called with the bare ticker, so a crypto symbol could match an unrelated equity. DB
+  price snapshots are the last-resort fallback. US movers try Alpha Vantage, then Polygon (each counts only with both lists
   non-empty), then a curated Yahoo list; IL movers are Yahoo only. A Yahoo scan must quote
   at least 75% of its tickers (`MOVERS_MIN_FRACTION`). A failed scan writes nothing, so the
   fresh and `:stale` cache copies stay. Live FX: Yahoo `{CCY}=X`, then ExchangeRate-API,
