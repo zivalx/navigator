@@ -111,7 +111,8 @@ async def compute_and_store_breadth() -> None:
     the background scheduler — never inline from a request.
 
     Nothing is written unless prices arrived for BREADTH_MIN_FRACTION of the
-    constituents and both indicators have a value; otherwise it raises.
+    constituents, overall and on each of the last two days, and both
+    indicators have a value; otherwise it raises.
     """
     try:
         symbols = await _constituents()
@@ -128,7 +129,19 @@ async def compute_and_store_breadth() -> None:
             what="breadth closes",
         )
 
-        results = compute_breadth_from_closes(_closes_frame(bulk.closes))
+        closes = _closes_frame(bulk.closes)
+        # The indicators are computed on the last two days only, so those need
+        # the same coverage: a few symbols ahead of the rest must not decide them.
+        for _, day in closes.tail(2).iterrows():
+            connectors.expect(
+                list(day.dropna()),
+                min_fraction_of=len(symbols),
+                fraction=BREADTH_MIN_FRACTION,
+                source="yahoo",
+                what="breadth closes on the latest days",
+            )
+
+        results = compute_breadth_from_closes(closes)
         empty = [key for key, values in results.items() if values["value"] is None]
         if empty:
             raise connectors.Incomplete(

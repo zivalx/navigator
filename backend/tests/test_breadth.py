@@ -169,6 +169,35 @@ async def test_ninety_percent_is_enough(monkeypatch, fake_cache):
 
 
 @pytest.mark.asyncio
+async def test_thin_latest_row_keeps_old_value_and_fails(monkeypatch, fake_cache):
+    def one_symbol_ahead(symbols):
+        bulk = _bulk(symbols, len(symbols))
+        series = bulk.closes[symbols[0]]
+        series[max(series) + timedelta(days=1)] = 1.0
+        return bulk
+
+    _fake_sources(monkeypatch, download=one_symbol_ahead)
+    with pytest.raises(connectors.Incomplete):
+        await breadth.compute_and_store_breadth()
+    _assert_untouched(fake_cache)
+
+
+@pytest.mark.asyncio
+async def test_thin_previous_row_fails(monkeypatch, fake_cache):
+    def half_missing_a_day(symbols):
+        bulk = _bulk(symbols, len(symbols))
+        for symbol in symbols[:50]:
+            series = bulk.closes[symbol]
+            del series[sorted(series)[-2]]
+        return bulk
+
+    _fake_sources(monkeypatch, download=half_missing_a_day)
+    with pytest.raises(connectors.Incomplete):
+        await breadth.compute_and_store_breadth()
+    _assert_untouched(fake_cache)
+
+
+@pytest.mark.asyncio
 async def test_constituents_fall_back_to_bundled_list(monkeypatch, fake_cache):
     async def short_page():
         raise connectors.Incomplete(
