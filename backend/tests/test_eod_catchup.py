@@ -158,19 +158,47 @@ async def test_catchup_crypto_and_other_rules(db_session, env):
     assert (ts.hour, ts.minute, ts.second) == (23, 59, 59)
     other = _rows(db_session, fund)
     assert [r.trade_date for r in other] == [WED, THU]  # today always skipped
-    # the connector gives dates, not raw bar times: midnight in the exchange zone
-    assert other[0].timestamp.replace(tzinfo=None) == datetime(2026, 11, 18, 0, 0)
+    # the connector gives dates, not raw bar times: noon UTC on the trade date
+    assert other[0].timestamp.replace(tzinfo=None) == datetime(2026, 11, 18, 12, 0)
 
 
 @pytest.mark.asyncio
-async def test_catchup_other_row_time_is_midnight_in_exchange_zone(db_session, env):
+async def test_catchup_other_row_time_is_noon_utc_on_trade_date(db_session, env):
     asset = _hold(db_session, symbol="FND", market_region=MarketRegion.EU)
     meta = {"currency": "EUR", "exchangeTimezoneName": "Europe/Berlin"}
     env["handler"] = lambda r: httpx.Response(200, json=_body(meta, [(_utc(WED, 8, 0), 1.0)]))
     await eod_catchup()
     [row] = _rows(db_session, asset)
     assert row.trade_date == WED
-    assert row.timestamp.replace(tzinfo=None) == datetime(2026, 11, 17, 23, 0)  # 00:00 CET
+    assert row.timestamp.replace(tzinfo=None) == datetime(2026, 11, 18, 12, 0)
+
+
+@pytest.mark.asyncio
+async def test_catchup_east_of_utc_row_date_matches_trade_date(db_session, env):
+    """A later day's bar must not be stamped into an earlier UTC day, where the
+    portfolio valuation would prefer it over that day's own close."""
+    asset = _hold(db_session, symbol="FND", market_region=MarketRegion.ASIA)
+    meta = {"currency": "USD", "exchangeTimezoneName": "Asia/Tokyo"}
+    bars = [(_utc(WED, 0, 0), 10.0), (_utc(THU, 0, 0), 20.0)]
+    env["handler"] = lambda r: httpx.Response(200, json=_body(meta, bars))
+    await eod_catchup()
+    rows = _rows(db_session, asset)
+    assert [r.trade_date for r in rows] == [WED, THU]
+    assert all(r.timestamp.date() == r.trade_date for r in rows)
+    await PortfolioService(db_session, base_currency=Currency.USD).compute_daily_snapshot(WED)
+    assert db_session.query(PortfolioSnapshot).filter_by(date=WED).one().nav == 10.0
+
+
+@pytest.mark.asyncio
+async def test_catchup_other_row_time_never_passes_now(db_session, env):
+    asset = _hold(db_session, symbol="FND", market_region=MarketRegion.ASIA)
+    env["now"] = datetime(2026, 11, 19, 11, 0, tzinfo=timezone.utc)  # already Fri 20th there
+    meta = {"currency": "USD", "exchangeTimezoneName": "Pacific/Kiritimati"}  # UTC+14
+    env["handler"] = lambda r: httpx.Response(200, json=_body(meta, [(_utc(WED, 22, 0), 1.0)]))
+    await eod_catchup()
+    [row] = _rows(db_session, asset)
+    assert row.trade_date == THU
+    assert row.timestamp.replace(tzinfo=None) == datetime(2026, 11, 19, 11, 0)
 
 
 @pytest.mark.asyncio

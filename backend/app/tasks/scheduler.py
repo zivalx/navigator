@@ -305,7 +305,7 @@ def _catchup_start(
 
 
 def _bar_row_time(
-    exchange: str, trade_date: date, bar_ts: datetime, local_today: date, now: datetime
+    exchange: str, trade_date: date, local_today: date, now: datetime
 ) -> datetime | None:
     """The `ts` to store for a daily bar, or None if the bar is not a finished
     session day (today's in-progress bar, a day with no session)."""
@@ -316,7 +316,11 @@ def _bar_row_time(
             return None
         return datetime.combine(trade_date, dt_time(23, 59, 59), tzinfo=timezone.utc)
     if exchange == "other":
-        return None if trade_date >= local_today else bar_ts
+        if trade_date >= local_today:
+            return None
+        # No session calendar. Valuation picks rows by the UTC date of `ts`, so
+        # it must be `trade_date`: noon UTC, never in the future.
+        return min(datetime.combine(trade_date, dt_time(12, 0), tzinfo=timezone.utc), now)
     bounds = session_bounds(exchange, trade_date)
     if bounds is None:  # no session that day: nothing to record
         return None
@@ -361,10 +365,7 @@ async def _catchup_asset(
         trade_date = bar.date
         if trade_date < start_date:  # the connector asks one day early
             continue
-        midnight = datetime.combine(trade_date, dt_time(0, 0), tzinfo=zone)
-        row_ts = _bar_row_time(
-            exchange, trade_date, midnight.astimezone(timezone.utc), local_today, now
-        )
+        row_ts = _bar_row_time(exchange, trade_date, local_today, now)
         if row_ts is None:
             continue
         upsert_eod(
