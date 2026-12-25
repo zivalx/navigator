@@ -9,29 +9,26 @@ background scheduler (see app/tasks/scheduler.py). The /indicators endpoint
 only ever reads the cached result (see get_cached_breadth).
 """
 
-import asyncio
-import io
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
-import httpx
+import connectors
 import pandas as pd
-import yfinance as yf
 
 from ..cache import cache
+from ..providers import sp500
+from ..providers.yahoo import YahooFinanceProvider
 from .log_redaction import redact_secrets
 
 logger = logging.getLogger(__name__)
 
-WIKI_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
-WIKI_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
-}
 FALLBACK_PATH = Path(__file__).resolve().parent.parent / "data" / "sp500_constituents.txt"
 
-CHUNK_SIZE = 100
+# Prices for at least this share of the constituents, or the run fails and the
+# last good value stays cached.
+BREADTH_MIN_FRACTION = 0.9
 
 CACHE_KEYS = {
     "s5fi": "breadth:s5fi",
@@ -47,72 +44,23 @@ def _load_fallback_constituents() -> List[str]:
         return [line.strip() for line in f if line.strip()]
 
 
-async def fetch_sp500_constituents() -> List[str]:
-    """
-    Fetch current S&P 500 constituent tickers from Wikipedia's
-    "List of S&P 500 companies" page (first table), converting dots to
-    dashes for Yahoo compatibility (BRK.B -> BRK-B).
-
-    Falls back to the bundled snapshot at app/data/sp500_constituents.txt
-    if the live fetch fails for any reason (network, layout change, etc).
-    """
+async def _constituents() -> List[str]:
+    """Current S&P 500 tickers, or the bundled snapshot if Wikipedia fails."""
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            response = await client.get(
-                WIKI_URL, headers=WIKI_HEADERS, follow_redirects=True
-            )
-            response.raise_for_status()
-
-        tables = pd.read_html(io.StringIO(response.text))
-        df = tables[0]
-        symbols = [
-            str(s).strip().replace(".", "-")
-            for s in df["Symbol"].tolist()
-            if str(s).strip()
-        ]
-        if not symbols:
-            raise ValueError("Wikipedia table returned no symbols")
-        return symbols
-    except Exception as e:
+        return await sp500.constituent_symbols()
+    except connectors.SourceError as e:
         logger.warning(
             "Breadth: Wikipedia constituent fetch failed (%s); using bundled fallback",
-            e,
+            type(e).__name__,
         )
         return _load_fallback_constituents()
 
 
-def _chunk(items: List[str], size: int) -> List[List[str]]:
-    return [items[i:i + size] for i in range(0, len(items), size)]
-
-
-def _download_chunk_closes(symbols: List[str]) -> pd.DataFrame:
-    """
-    Blocking call: batch-download ~1y of daily closes for a chunk of
-    symbols via yf.download. Returns a DataFrame with one column per
-    symbol (missing/failed symbols are simply absent).
-    """
-    data = yf.download(
-        symbols,
-        period="1y",
-        interval="1d",
-        group_by="ticker",
-        progress=False,
-        threads=True,
-        auto_adjust=False,
-    )
-
-    closes: Dict[str, pd.Series] = {}
-    if isinstance(data.columns, pd.MultiIndex):
-        top_level = set(data.columns.get_level_values(0))
-        for symbol in symbols:
-            if symbol in top_level and "Close" in data[symbol]:
-                series = data[symbol]["Close"].dropna()
-                if not series.empty:
-                    closes[symbol] = data[symbol]["Close"]
-    elif len(symbols) == 1 and "Close" in data.columns:
-        closes[symbols[0]] = data["Close"]
-
-    return pd.DataFrame(closes)
+def _closes_frame(closes: Dict[str, Dict[date, float]]) -> pd.DataFrame:
+    """One column per symbol, one row per trading day, oldest first."""
+    frame = pd.DataFrame(closes)
+    frame.index = pd.DatetimeIndex(frame.index)
+    return frame.sort_index()
 
 
 def compute_breadth_from_closes(closes: pd.DataFrame) -> Dict[str, Dict[str, Optional[float]]]:
@@ -161,30 +109,34 @@ async def compute_and_store_breadth() -> None:
     closes, compute S5FI/S5TH, and cache the results in Redis without
     expiry (overwritten on the next run). Intended to be called only from
     the background scheduler — never inline from a request.
+
+    Nothing is written unless prices arrived for BREADTH_MIN_FRACTION of the
+    constituents and both indicators have a value; otherwise it raises.
     """
     try:
-        symbols = await fetch_sp500_constituents()
+        symbols = await _constituents()
         if not symbols:
             raise RuntimeError("Breadth: no constituents available")
 
-        all_closes = []
-        for chunk_symbols in _chunk(symbols, CHUNK_SIZE):
-            try:
-                chunk_df = await asyncio.to_thread(_download_chunk_closes, chunk_symbols)
-                if not chunk_df.empty:
-                    all_closes.append(chunk_df)
-            except Exception as e:
-                logger.warning(
-                    "Breadth: chunk download failed for %d symbols (%s)",
-                    len(chunk_symbols),
-                    redact_secrets(e),
-                )
+        async with YahooFinanceProvider() as provider:
+            bulk = await provider.download_closes(symbols)
+        connectors.expect(
+            list(bulk.closes),
+            min_fraction_of=len(symbols),
+            fraction=BREADTH_MIN_FRACTION,
+            source="yahoo",
+            what="breadth closes",
+        )
 
-        if not all_closes:
-            raise RuntimeError("Breadth: no price data downloaded")
-
-        closes = pd.concat(all_closes, axis=1).sort_index()
-        results = compute_breadth_from_closes(closes)
+        results = compute_breadth_from_closes(_closes_frame(bulk.closes))
+        empty = [key for key, values in results.items() if values["value"] is None]
+        if empty:
+            raise connectors.Incomplete(
+                f"yahoo: not enough price history for {', '.join(empty)}",
+                got=len(results) - len(empty),
+                required=len(results),
+                source="yahoo",
+            )
 
         computed_at = datetime.now(timezone.utc).isoformat()
         for key, values in results.items():
