@@ -1,68 +1,44 @@
+"""CNN Fear & Greed Index (stocks sentiment), as an adapter over
+`connectors.fear_greed`.
+
+The connector owns the request (browser headers, pacing, retries, breaker) and
+the parsing; connector errors (`connectors.SourceError` subclasses) propagate.
+"""
 from typing import Dict, Optional
-import httpx
+
+from connectors.fear_greed import CnnFearGreedClient
 
 
 class CNNFearGreedProvider:
-    """CNN Fear & Greed Index provider (stocks sentiment).
+    """CNN Fear & Greed Index provider (stocks sentiment)."""
 
-    CNN's dataviz API blocks requests without a browser-like User-Agent
-    (returns 418/403 for default HTTP clients), so we spoof one.
-    """
+    def __init__(self, client: Optional[CnnFearGreedClient] = None):
+        self._client = client
+        self._owns_client = client is None
 
-    URL = "https://production.dataviz.cnn.io/index/fearandgreed/graphdata"
-
-    HEADERS = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Referer": "https://www.cnn.com/markets/fear-and-greed",
-        "Origin": "https://www.cnn.com",
-    }
-
-    def __init__(self):
-        self.client = httpx.AsyncClient(timeout=10.0)
+    @property
+    def client(self) -> CnnFearGreedClient:
+        """The connector client; the default one is built on first use."""
+        if self._client is None:
+            self._client = CnnFearGreedClient()
+        return self._client
 
     async def close(self):
-        await self.client.aclose()
-
-    @staticmethod
-    def parse(data: Dict) -> Dict:
-        """Parse the raw CNN dataviz JSON payload into a normalized dict.
-
-        Expects a `fear_and_greed` block with `score`, `rating`, and
-        `previous_close` (yesterday's score).
-        """
-        fng = data.get("fear_and_greed") or {}
-
-        score: Optional[float] = fng.get("score")
-        raw_rating = fng.get("rating")
-        rating: Optional[str] = (
-            raw_rating.strip().lower().replace(" ", "_") if raw_rating else None
-        )
-        previous_close: Optional[float] = fng.get("previous_close")
-
-        change = None
-        if score is not None and previous_close is not None:
-            change = round(score - previous_close, 2)
-
-        return {
-            "value": round(score, 2) if score is not None else None,
-            "rating": rating,
-            "change": change,
-        }
-
-    async def get_fear_greed(self) -> Dict:
-        """Fetch and parse the current CNN Fear & Greed index."""
-        response = await self.client.get(self.URL, headers=self.HEADERS)
-        response.raise_for_status()
-        data = response.json()
-        return self.parse(data)
+        """Close the connector client if this provider built it."""
+        if self._owns_client and self._client is not None:
+            await self._client.aclose()
 
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
+    async def __aexit__(self, *exc_info):
         await self.close()
+
+    async def get_fear_greed(self) -> Dict:
+        """The current index: value, rating and change since the previous close."""
+        reading = await self.client.get_index()
+        return {
+            "value": round(reading.value, 2),
+            "rating": reading.rating,
+            "change": None if reading.change is None else round(reading.change, 2),
+        }

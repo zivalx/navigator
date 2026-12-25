@@ -1,96 +1,113 @@
-"""Parser tests for the CNN Fear & Greed and alternative.me Crypto Fear &
-Greed providers, against canned JSON fixtures (no network).
+"""The CNN and alternative.me providers are thin adapters over
+`connectors.fear_greed`: these pin the mapping onto Navigator's dicts.
 """
+import connectors
+import pytest
+from connectors.fear_greed import AlternativeMeClient, CnnFearGreedClient
+
 from app.providers.alternative_me import AlternativeMeFearGreedProvider
 from app.providers.cnn import CNNFearGreedProvider
 
-
-CNN_FIXTURE = {
-    "fear_and_greed": {
-        "score": 38.0,
-        "rating": "fear",
-        "timestamp": "2026-07-23T15:00:00+00:00",
-        "previous_close": 42.0,
-        "previous_1_week": 41.2,
-        "previous_1_month": 28.5,
-        "previous_1_year": 76.4,
-    },
-    "fear_and_greed_historical": {"data": []},
-}
+CNN_HOST, CNN_PATH = "production.dataviz.cnn.io", "/index/fearandgreed/graphdata"
+ALT_HOST, ALT_PATH = "api.alternative.me", "/fng/"
 
 
-def test_cnn_parse_extracts_score_rating_and_change():
-    result = CNNFearGreedProvider.parse(CNN_FIXTURE)
-
-    assert result["value"] == 38.0
-    assert result["rating"] == "fear"
-    assert result["change"] == -4.0
+async def _cnn(web, block):
+    web.route(CNN_HOST, CNN_PATH, json={"fear_and_greed": block})
+    async with CNNFearGreedProvider() as provider:
+        return await provider.get_fear_greed()
 
 
-def test_cnn_parse_normalizes_multiword_rating():
-    fixture = {
-        "fear_and_greed": {
-            "score": 92.0,
-            "rating": "extreme greed",
-            "previous_close": 90.0,
-        }
-    }
-    result = CNNFearGreedProvider.parse(fixture)
+async def _alt(web, entries):
+    web.route(ALT_HOST, ALT_PATH, json={"data": entries})
+    async with AlternativeMeFearGreedProvider() as provider:
+        return await provider.get_fear_greed()
+
+
+@pytest.mark.asyncio
+async def test_cnn_maps_score_rating_and_change(web):
+    result = await _cnn(web, {"score": 38.0, "rating": "fear", "previous_close": 42.0})
+
+    assert result == {"value": 38.0, "rating": "fear", "change": -4.0}
+
+
+@pytest.mark.asyncio
+async def test_cnn_normalizes_multiword_rating(web):
+    result = await _cnn(web, {"score": 92.0, "rating": "extreme greed", "previous_close": 90.0})
 
     assert result["rating"] == "extreme_greed"
     assert result["change"] == 2.0
 
 
-def test_cnn_parse_missing_block_returns_none():
-    result = CNNFearGreedProvider.parse({})
+@pytest.mark.asyncio
+async def test_cnn_without_previous_close_has_no_change(web):
+    result = await _cnn(web, {"score": 38.456, "rating": "fear"})
 
-    assert result["value"] is None
-    assert result["rating"] is None
-    assert result["change"] is None
-
-
-ALT_ME_FIXTURE = {
-    "name": "Fear and Greed Index",
-    "data": [
-        {"value": "31", "value_classification": "Fear", "timestamp": "1753300000"},
-        {"value": "33", "value_classification": "Fear", "timestamp": "1753213600"},
-    ],
-}
+    assert result == {"value": 38.46, "rating": "fear", "change": None}
 
 
-def test_alternative_me_parse_extracts_value_rating_and_change():
-    result = AlternativeMeFearGreedProvider.parse(ALT_ME_FIXTURE)
+@pytest.mark.asyncio
+async def test_cnn_missing_block_raises(web):
+    web.route(CNN_HOST, CNN_PATH, json={})
 
-    assert result["value"] == 31.0
-    assert result["rating"] == "fear"
-    assert result["change"] == -2.0
+    async with CNNFearGreedProvider() as provider:
+        with pytest.raises(connectors.BadData):
+            await provider.get_fear_greed()
 
 
-def test_alternative_me_parse_normalizes_multiword_classification():
-    fixture = {
-        "data": [
-            {"value": "10", "value_classification": "Extreme Fear"},
-            {"value": "15", "value_classification": "Fear"},
-        ]
-    }
-    result = AlternativeMeFearGreedProvider.parse(fixture)
+@pytest.mark.asyncio
+async def test_alternative_me_maps_value_rating_and_change(web):
+    result = await _alt(web, [
+        {"value": "31", "value_classification": "Fear"},
+        {"value": "33", "value_classification": "Fear"},
+    ])
+
+    assert result == {"value": 31.0, "rating": "fear", "change": -2.0}
+    assert web.calls[-1].url.params["limit"] == "2"
+
+
+@pytest.mark.asyncio
+async def test_alternative_me_normalizes_multiword_classification(web):
+    result = await _alt(web, [
+        {"value": "10", "value_classification": "Extreme Fear"},
+        {"value": "15", "value_classification": "Fear"},
+    ])
 
     assert result["rating"] == "extreme_fear"
     assert result["change"] == -5.0
 
 
-def test_alternative_me_parse_single_entry_has_no_change():
-    fixture = {"data": [{"value": "50", "value_classification": "Neutral"}]}
-    result = AlternativeMeFearGreedProvider.parse(fixture)
+@pytest.mark.asyncio
+async def test_alternative_me_single_entry_has_no_change(web):
+    result = await _alt(web, [{"value": "50", "value_classification": "Neutral"}])
 
-    assert result["value"] == 50.0
-    assert result["rating"] == "neutral"
-    assert result["change"] is None
+    assert result == {"value": 50.0, "rating": "neutral", "change": None}
 
 
-def test_alternative_me_parse_empty_data_returns_none():
-    result = AlternativeMeFearGreedProvider.parse({"data": []})
+@pytest.mark.asyncio
+async def test_alternative_me_empty_data_raises(web):
+    web.route(ALT_HOST, ALT_PATH, json={"data": []})
 
-    assert result["value"] is None
-    assert result["rating"] is None
-    assert result["change"] is None
+    async with AlternativeMeFearGreedProvider() as provider:
+        with pytest.raises(connectors.BadData):
+            await provider.get_fear_greed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_cls, client_cls", [
+    (CNNFearGreedProvider, CnnFearGreedClient),
+    (AlternativeMeFearGreedProvider, AlternativeMeClient),
+])
+async def test_injected_client_is_not_closed(monkeypatch, provider_cls, client_cls):
+    client = client_cls()
+    closed = []
+
+    async def record_close():
+        closed.append(True)
+
+    monkeypatch.setattr(client, "aclose", record_close)
+
+    async with provider_cls(client=client) as provider:
+        assert provider.client is client
+
+    assert closed == []

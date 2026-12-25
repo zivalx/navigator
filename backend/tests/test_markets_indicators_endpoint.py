@@ -19,7 +19,8 @@ from app.services.indicators import REGISTRY
 YAHOO_QUOTES = {
     "^VIX": {"symbol": "^VIX", "price": 18.42, "change": -0.35, "changePercent": -1.87},
     "^GSPC": {"symbol": "^GSPC", "price": 5000.0, "change": 12.5, "changePercent": 0.25},
-    "^TNX": {"symbol": "^TNX", "price": 43.2, "change": -0.5, "changePercent": -1.14},
+    # Yields arrive from the adapter already scaled by the connector.
+    "^TNX": {"symbol": "^TNX", "price": 4.32, "change": -0.05, "changePercent": -1.14},
 }
 
 
