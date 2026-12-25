@@ -5,6 +5,7 @@ from datetime import datetime
 import connectors
 import httpx
 import pytest
+from connectors.exchangerate import ExchangeRateClient
 from connectors.yahoo import YahooClient
 
 from app.config import settings
@@ -216,3 +217,68 @@ async def test_close_closes_yahoo_client(db_session, net, monkeypatch):
     yahoo_client = svc._yahoo.client
     await svc.close()
     assert closed == [yahoo_client]
+
+
+# --- ExchangeRate-API through the connector ---------------------------------
+
+def _yahoo_down(web):
+    web.route(YAHOO_HOST, CHART_PATH + "ILS=X", status=503)
+
+
+@pytest.mark.asyncio
+async def test_keyed_quota_error_falls_back_to_db(db_session, web, fake_cache, monkeypatch):
+    monkeypatch.setattr(settings, "exchangerate_api_key", "k")
+    db_session.add(FxRate(id=str(uuid.uuid4()), base_currency=Currency.USD,
+                          quote_currency=Currency.ILS, rate=3.5, timestamp=datetime(2026, 1, 1)))
+    db_session.add(FxRate(id=str(uuid.uuid4()), base_currency=Currency.USD,
+                          quote_currency=Currency.ILS, rate=3.6, timestamp=datetime(2026, 1, 2)))
+    db_session.commit()
+    _yahoo_down(web)
+    web.route("v6.exchangerate-api.com", "/v6/k/pair/USD/ILS",
+              json={"result": "error", "error-type": "quota-reached"})
+    svc = FxService(db_session)
+    assert await svc.get_rate(Currency.USD, Currency.ILS) == pytest.approx(3.6)
+    # The monthly quota is not spent on retries.
+    assert [r.url.host for r in web.calls].count("v6.exchangerate-api.com") == 1
+    assert db_session.query(FxRate).count() == 2
+    await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_keyless_rate(db_session, web, fake_cache, monkeypatch):
+    monkeypatch.setattr(settings, "exchangerate_api_key", "")
+    _yahoo_down(web)
+    web.route("api.exchangerate-api.com", "/v4/latest/USD", json={"rates": {"ILS": 3.7}})
+    svc = FxService(db_session)
+    assert await svc.get_rate(Currency.USD, Currency.ILS) == pytest.approx(3.7)
+    row = db_session.query(FxRate).one()
+    assert (row.base_currency, row.quote_currency) == (Currency.USD, Currency.ILS)
+    assert row.rate == pytest.approx(3.7)
+    await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_yahoo_rate_crossed_through_usd(db_session, net, fake_cache):
+    net.yahoo = {"ILS": 3.6, "EUR": 0.9}
+    svc = FxService(db_session)
+    assert await svc.get_rate(Currency.ILS, Currency.EUR) == pytest.approx(0.9 / 3.6)
+    assert net.hit(ERAPI) == []
+    await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_close_closes_exchangerate_client(db_session, net, fake_cache, monkeypatch):
+    closed = []
+    real_aclose = ExchangeRateClient.aclose
+
+    async def aclose(self):
+        closed.append(self)
+        await real_aclose(self)
+
+    monkeypatch.setattr(ExchangeRateClient, "aclose", aclose)
+    net.erapi = {"rates": {"ILS": 3.9}}  # Yahoo 404s
+    svc = FxService(db_session)
+    await svc.get_rate(Currency.USD, Currency.ILS)
+    exchangerate_client = svc._exchangerate.client
+    await svc.close()
+    assert closed == [exchangerate_client]
