@@ -101,7 +101,9 @@ async def test_yahoo_il_movers_split_and_named(monkeypatch):
 
     async def quotes(self, symbols):
         seen.extend(symbols)
+        # The rest of the list is flat: a scan needs most names to have quoted.
         return {
+            **{s: _quote(s, 0.0) for s in symbols},
             "LUMI.TA": _quote("LUMI.TA", 2.5, price=71.67),
             "TEVA.TA": _quote("TEVA.TA", -1.2, price=132.1),
             "NICE.TA": _quote("NICE.TA", 0.0),

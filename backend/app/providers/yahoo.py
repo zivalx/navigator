@@ -9,7 +9,7 @@ import asyncio
 from datetime import date, datetime, timezone
 from typing import Dict, List, Optional
 
-from connectors import NotFound
+from connectors import NotFound, expect
 from connectors.yahoo import (
     BulkCloses,
     Chart,
@@ -28,6 +28,9 @@ _SEARCH_TYPES = {
     "INDEX": "index",
     "CRYPTOCURRENCY": "crypto",
 }
+
+# A movers scan that quoted less than this share of its list is incomplete.
+MOVERS_MIN_FRACTION = 0.75
 
 
 def _quote_dict(symbol: str, q: Quote) -> Dict:
@@ -50,6 +53,16 @@ def _quote_dict(symbol: str, q: Quote) -> Dict:
         "exchange": q.exchange or "",
         "source": "yahoo",
     }
+
+
+def _expect_movers(quotes: Dict[str, Dict], tickers) -> None:
+    expect(
+        list(quotes.values()),
+        min_fraction_of=len(tickers),
+        fraction=MOVERS_MIN_FRACTION,
+        source="yahoo",
+        what="movers quotes",
+    )
 
 
 class YahooFinanceProvider:
@@ -230,8 +243,12 @@ class YahooFinanceProvider:
         return both["gainers" if direction == "gainers" else "losers"]
 
     async def get_us_movers(self, limit: int = 10) -> Dict[str, List[Dict]]:
-        """Gainers and losers from ONE pass over MOVER_TICKERS."""
+        """Gainers and losers from ONE pass over MOVER_TICKERS.
+
+        Too few quotes raises `connectors.Incomplete`.
+        """
         quotes = await self.get_quotes(self.MOVER_TICKERS)
+        _expect_movers(quotes, self.MOVER_TICKERS)
         movers = sorted(quotes.values(), key=lambda q: q.get("changePercent", 0), reverse=True)
         return {"gainers": movers[:limit], "losers": movers[::-1][:limit]}
 
@@ -239,9 +256,11 @@ class YahooFinanceProvider:
         """Tel Aviv gainers and losers from one pass over IL_MOVER_NAMES.
 
         Prices are ILS major units (agorot normalized by get_quote). Only
-        names that actually moved are listed on each side.
+        names that actually moved are listed on each side. Too few quotes
+        raises `connectors.Incomplete`.
         """
         quotes = await self.get_quotes(list(self.IL_MOVER_NAMES))
+        _expect_movers(quotes, self.IL_MOVER_NAMES)
         movers = []
         for symbol, quote in quotes.items():
             movers.append({**quote, "name": self.IL_MOVER_NAMES.get(symbol, symbol)})

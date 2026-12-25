@@ -216,35 +216,36 @@ class MarketDataService:
         await cache.set(key, data, ttl=MOVERS_TTL)
         await cache.set(f"{key}:stale", data, ttl=MOVERS_STALE_TTL)
 
-    async def _fetch_and_cache_movers(self) -> None:
+    async def _fetch_and_cache_movers(self) -> bool:
         """
         Fetch both gainers and losers and cache them.
         Alpha Vantage (1 call for both) → Polygon → Yahoo (curated fallback,
         one concurrent pass for both directions).
+
+        True when a provider's result was written. Otherwise nothing is
+        written, so the fresh and stale copies stay as they were.
         """
         # Try Alpha Vantage — one call gets both gainers + losers
         if self.alphavantage:
             try:
                 both = await self.alphavantage.get_all_movers()
-                if both.get("gainers") or both.get("losers"):
+                if both.get("gainers") and both.get("losers"):
                     await self._cache_movers("gainers", both["gainers"])
                     await self._cache_movers("losers", both["losers"])
-                    return
+                    return True
             except Exception as e:
                 logger.warning("FALLBACK [movers]: Alpha Vantage failed (%s)", redact_secrets(e))
 
         # Try Polygon for each direction
         if self.polygon:
             try:
-                found = False
-                for direction in ("gainers", "losers"):
-                    result = await self.polygon.get_movers(direction, 20)
-                    if result:
-                        await self._cache_movers(direction, result)
-                        found = True
+                gainers = await self.polygon.get_movers("gainers", 20)
+                losers = await self.polygon.get_movers("losers", 20)
                 # Before the open no ticker has a day close: ask the next one.
-                if found:
-                    return
+                if gainers and losers:
+                    await self._cache_movers("gainers", gainers)
+                    await self._cache_movers("losers", losers)
+                    return True
             except Exception as e:
                 logger.warning("FALLBACK [movers]: Polygon failed (%s)", redact_secrets(e))
 
@@ -252,34 +253,37 @@ class MarketDataService:
         try:
             both = await self.yahoo.get_us_movers(20)
             for direction in ("gainers", "losers"):
-                if both[direction]:
-                    await self._cache_movers(direction, both[direction])
+                await self._cache_movers(direction, both[direction])
             logger.warning("FALLBACK [movers]: using Yahoo curated list")
-            return
+            return True
         except Exception as e:
             logger.warning("FALLBACK [movers]: Yahoo also failed (%s)", redact_secrets(e))
 
         logger.warning("ALL PROVIDERS FAILED [movers]: no data available")
+        return False
 
-    async def _fetch_and_cache_il_movers(self) -> None:
+    async def _fetch_and_cache_il_movers(self) -> bool:
         """Tel Aviv movers. Yahoo only: Alpha Vantage and Polygon movers are
-        US-market lists priced in USD."""
+        US-market lists priced in USD.
+
+        True when the scan was written (one side may be empty). A failed or
+        incomplete scan writes nothing.
+        """
         try:
             both = await self.yahoo.get_il_movers(20)
         except Exception as e:
             logger.warning("ALL PROVIDERS FAILED [movers:IL]: Yahoo failed (%s)", redact_secrets(e))
-            return
+            return False
         for direction in ("gainers", "losers"):
             await self._cache_movers(direction, both[direction], region="IL")
+        return True
 
     async def _refresh_movers_once(self, region: str) -> bool:
-        """One fetch; never raises. True when the fresh keys were filled."""
+        """One fetch; never raises. True when a new scan was written."""
         try:
             if region == "IL":
-                await self._fetch_and_cache_il_movers()
-            else:
-                await self._fetch_and_cache_movers()
-            return await cache.get(f"movers:{'IL:' if region == 'IL' else ''}gainers") is not None
+                return await self._fetch_and_cache_il_movers()
+            return await self._fetch_and_cache_movers()
         except Exception as e:
             logger.warning("movers refresh [%s] failed: %s", region, redact_secrets(e))
             return False

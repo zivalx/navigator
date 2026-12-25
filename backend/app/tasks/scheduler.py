@@ -781,16 +781,17 @@ async def quote_refresh() -> None:
 
 async def movers_refresh() -> None:
     """Pre-warm the US and IL movers caches so the fresh keys rarely expire
-    under a user. Raises when neither region produced data (heartbeat error)."""
+    under a user. Raises when any region's scan failed (heartbeat error)."""
     db = SessionLocal()
     service = MarketDataService(db)
     try:
-        results = [await service.refresh_movers(region) for region in ("US", "IL")]
+        results = {region: await service.refresh_movers(region) for region in ("US", "IL")}
     finally:
         await service.close()
         db.close()
-    if not any(results):
-        raise RuntimeError("movers_refresh: no region produced data")
+    failed = [region for region, ok in results.items() if not ok]
+    if failed:
+        raise RuntimeError("movers_refresh: failed for " + ", ".join(failed))
 
 
 async def notify_triggered_alerts(db) -> None:
