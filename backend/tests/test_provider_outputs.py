@@ -122,13 +122,13 @@ async def test_yahoo_quote_blank_currency_is_usd(web):
 
 
 @pytest.mark.asyncio
-async def test_yahoo_quote_tnx_unscaled_today(web):
+async def test_yahoo_quote_tnx_scaled_by_connector(web):
     quote = await _yahoo_quote(
         web, "^TNX", currency="USD", regularMarketPrice=42.5,
         chartPreviousClose=42.0, instrumentType="INDEX",
     )
 
-    assert quote["price"] == 42.5
+    assert quote["price"] == 4.25
 
 
 @pytest.mark.asyncio

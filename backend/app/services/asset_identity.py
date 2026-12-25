@@ -3,7 +3,7 @@ import logging
 from dataclasses import dataclass
 from typing import Dict, Optional
 
-import httpx
+from connectors import SourceError
 from fastapi import HTTPException
 
 from ..models.asset import Currency, MarketRegion
@@ -63,7 +63,7 @@ async def derive_listing(symbol: str) -> ListingIdentity:
     provider = YahooFinanceProvider()
     try:
         meta = await provider.get_chart_meta(symbol)
-    except (httpx.HTTPError, ValueError) as e:  # ValueError: non-JSON body
+    except SourceError as e:
         logger.warning("listing lookup failed for %s: %s", symbol, type(e).__name__)
         raise ListingUnavailable() from e
     finally:

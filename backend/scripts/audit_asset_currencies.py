@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TextIO
 
-import httpx
+from connectors import SourceError
 from sqlalchemy.orm import Session
 
 from app.models.alert import PriceAlert
@@ -102,7 +102,7 @@ async def audit(db: Session, *, apply: bool, out: TextIO) -> AuditReport:
         for asset in assets:
             try:
                 meta = await provider.get_chart_meta(asset.symbol)
-            except (httpx.HTTPError, ValueError) as e:
+            except SourceError as e:
                 print(f"{asset.symbol}: skipped (yahoo unreachable: {type(e).__name__})", file=out)
                 report.skipped.append(asset.symbol)
                 skipped_assets.append(asset)

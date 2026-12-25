@@ -2,8 +2,10 @@
 import uuid
 from datetime import datetime
 
+import connectors
 import httpx
 import pytest
+from connectors.yahoo import YahooClient
 
 from app.config import settings
 from app.models.asset import Currency
@@ -12,7 +14,8 @@ from app.providers.yahoo import YahooFinanceProvider
 from app.services import fx as fx_module
 from app.services.fx import FxService
 
-YAHOO = "https://query1.finance.yahoo.com/v8/finance/chart/"
+YAHOO_HOST = "query1.finance.yahoo.com"
+CHART_PATH = "/v8/finance/chart/"
 ERAPI = "exchangerate-api.com"
 
 
@@ -21,42 +24,42 @@ def _yahoo_body(price):
 
 
 class _Net:
-    """Routes httpx.AsyncClient.get by URL; records calls; fails what isn't configured."""
+    """Answers Yahoo charts and ExchangeRate-API on the fake web; fails what isn't configured."""
 
-    def __init__(self, yahoo=None, erapi=None):
-        self.yahoo = yahoo or {}  # code -> per-USD price (or Exception)
-        self.erapi = erapi  # json body for exchangerate-api, or None to fail
-        self.calls = []
+    def __init__(self, web):
+        self.web = web
+        self.yahoo = {}  # code -> per-USD price (or Exception)
+        self.erapi = None  # json body for exchangerate-api, or None to fail
+        web.route(YAHOO_HOST, CHART_PATH + "*", handler=self._yahoo)
+        for host in ("api.exchangerate-api.com", "v6.exchangerate-api.com"):
+            web.route(host, "/*", handler=self._erapi)
 
-    async def get(self, client, url, params=None, headers=None, **kw):
-        self.calls.append((url, params))
-        req = httpx.Request("GET", url)
-        if url.startswith(YAHOO):
-            code = url[len(YAHOO):].removesuffix("=X")
-            value = self.yahoo.get(code)
-            if value is None:
-                return httpx.Response(404, json={"chart": {"result": None}}, request=req)
-            if isinstance(value, Exception):
-                raise value
-            return httpx.Response(200, json=_yahoo_body(value), request=req)
-        if ERAPI in url and self.erapi is not None:
-            return httpx.Response(200, json=self.erapi, request=req)
-        raise httpx.ConnectError("offline", request=req)
+    def _yahoo(self, request):
+        code = request.url.path[len(CHART_PATH):].removesuffix("=X")
+        value = self.yahoo.get(code)
+        if value is None:
+            return httpx.Response(404, json={"chart": {"result": None}})
+        if isinstance(value, Exception):
+            raise value
+        return httpx.Response(200, json=_yahoo_body(value))
+
+    def _erapi(self, request):
+        if self.erapi is None:
+            raise httpx.ConnectError("offline", request=request)
+        return httpx.Response(200, json=self.erapi)
+
+    @property
+    def calls(self):
+        return self.web.calls
 
     def hit(self, needle):
-        return [u for u, _ in self.calls if needle in u]
+        return [str(r.url) for r in self.web.calls if needle in str(r.url)]
 
 
 @pytest.fixture()
-def net(monkeypatch):
-    n = _Net()
-
-    async def fake_get(self, url, *a, **kw):
-        return await n.get(self, url, *a, **kw)
-
-    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+def net(web, monkeypatch):
     monkeypatch.setattr(settings, "exchangerate_api_key", None)
-    return n
+    return _Net(web)
 
 
 @pytest.fixture()
@@ -82,28 +85,31 @@ async def test_get_fx_quote_reads_regular_market_price(net):
     net.yahoo = {"ILS": 3.71}
     provider = YahooFinanceProvider()
     assert await provider.get_fx_quote("ILS") == 3.71
-    url, params = net.calls[0]
-    assert url == YahooFinanceProvider.QUERY_URL.format(symbol="ILS=X")
-    assert params == {"interval": "1d", "range": "1d"}
+    [request] = net.calls
+    assert (request.url.host, request.url.path) == (YAHOO_HOST, CHART_PATH + "ILS=X")
+    assert dict(request.url.params) == {"interval": "1d", "range": "1d"}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("price", [0, -1.0, None, "3.7"])
+@pytest.mark.parametrize("price", [0, -1.0, None])
 async def test_get_fx_quote_rejects_bad_price(net, price):
     net.yahoo = {"ILS": price} if price is not None else {}
     provider = YahooFinanceProvider()
-    with pytest.raises((ValueError, httpx.HTTPError)):
+    with pytest.raises(connectors.SourceError):
         await provider.get_fx_quote("ILS")
 
 
 @pytest.mark.asyncio
-async def test_get_fx_quote_missing_meta_price(monkeypatch):
-    async def fake_get(self, url, *a, **kw):
-        return httpx.Response(200, json={"chart": {"result": [{"meta": {}}]}},
-                              request=httpx.Request("GET", url))
+async def test_get_fx_quote_reads_numeric_string_price(net):
+    # The connector reads any finite number, a numeric string included.
+    net.yahoo = {"ILS": "3.7"}
+    assert await YahooFinanceProvider().get_fx_quote("ILS") == 3.7
 
-    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
-    with pytest.raises(ValueError):
+
+@pytest.mark.asyncio
+async def test_get_fx_quote_missing_meta_price(web):
+    web.route(YAHOO_HOST, CHART_PATH + "*", json={"chart": {"result": [{"meta": {}}]}})
+    with pytest.raises(connectors.BadData):
         await YahooFinanceProvider().get_fx_quote("ILS")
 
 
@@ -118,7 +124,7 @@ async def test_get_rate_prefers_yahoo(db_session, net):
     assert await svc.get_rate(Currency.ILS, Currency.USD) == pytest.approx(1 / 3.7)
     assert net.hit(ERAPI) == []
     # USD leg needs no request
-    assert all("USD=X" not in u for u, _ in net.calls)
+    assert net.hit("USD=X") == []
     await svc.close()
 
 
@@ -195,10 +201,18 @@ async def test_get_rate_keeps_cache_key_and_ttl(db_session, net, fake_cache):
 
 
 @pytest.mark.asyncio
-async def test_close_closes_yahoo_client(db_session, net):
+async def test_close_closes_yahoo_client(db_session, net, monkeypatch):
+    closed = []
+    real_aclose = YahooClient.aclose
+
+    async def aclose(self):
+        closed.append(self)
+        await real_aclose(self)
+
+    monkeypatch.setattr(YahooClient, "aclose", aclose)
     net.yahoo = {"ILS": 3.7}
     svc = FxService(db_session)
     await svc.get_rate(Currency.USD, Currency.ILS)
     yahoo_client = svc._yahoo.client
     await svc.close()
-    assert yahoo_client.is_closed
+    assert closed == [yahoo_client]

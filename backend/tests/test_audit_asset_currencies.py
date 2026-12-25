@@ -3,7 +3,7 @@ import io
 import uuid
 from datetime import datetime, timedelta, timezone
 
-import httpx
+import connectors
 import pytest
 
 from app.models.alert import PriceAlert
@@ -170,10 +170,10 @@ async def test_matching_asset_is_silent(db_session):
 async def test_yahoo_failure_is_skipped_and_blocks_apply(db_session, yahoo):
     set_marker(db_session, CUTOVER_MARKER, at=CUTOVER)
     make_asset(db_session, symbol="DOWN")
-    yahoo["DOWN"] = httpx.ConnectError("down")
+    yahoo["DOWN"] = connectors.SourceDown("yahoo: down", source="yahoo")
     out = io.StringIO()
     report = await audit(db_session, apply=True, out=out)
-    assert "DOWN: skipped (" in out.getvalue()
+    assert "DOWN: skipped (yahoo unreachable: SourceDown)" in out.getvalue()
     assert report.skipped == ["DOWN"] and report.aborted
     assert get_marker(db_session, ALERTS_CONVERTED_MARKER) is None
 

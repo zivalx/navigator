@@ -1,28 +1,60 @@
+"""Yahoo Finance, as an adapter over `connectors.yahoo`.
+
+Every request goes through `connectors.yahoo.YahooClient` (paced, retried and
+behind the shared source breaker); this module only maps the connector's
+records onto the dicts Navigator's services use. Connector errors
+(`connectors.SourceError` subclasses) propagate.
+"""
 import asyncio
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from datetime import date, datetime, timezone
 from typing import Dict, List, Optional
-from datetime import date, datetime, timedelta, timezone
+
+from connectors import NotFound
+from connectors.yahoo import (
+    BulkCloses,
+    Chart,
+    Quote,
+    YahooClient,
+    YahooClientConfig,
+    download_closes,
+)
 
 from ..config import settings
 from .base import BaseProvider
 
+_SEARCH_TYPES = {
+    "EQUITY": "stock",
+    "ETF": "etf",
+    "MUTUALFUND": "fund",
+    "INDEX": "index",
+    "CRYPTOCURRENCY": "crypto",
+}
 
-def _normalize(code):
-    # Imported lazily: app.services' package init imports the providers.
-    from ..services.currency_units import normalize_quote_currency
 
-    return normalize_quote_currency(code)
+def _quote_dict(symbol: str, q: Quote) -> Dict:
+    factor = q.unit_factor * q.value_scale
+    if q.change is None:
+        change = 0
+    else:
+        change = round(q.change, 2) if factor == 1 else round(q.change, 6)
+    return {
+        "symbol": symbol,
+        "price": q.price,
+        "change": change,
+        # 0 when the previous close is missing, as before the connector.
+        "changePercent": 0 if q.change_percent is None else round(q.change_percent, 2),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "marketTime": q.market_time.isoformat() if q.market_time else None,
+        "exchangeTimezone": q.exchange_tz,
+        "currency": q.currency or "USD",
+        "unitFactor": q.unit_factor,
+        "exchange": q.exchange or "",
+        "source": "yahoo",
+    }
 
 
 class YahooFinanceProvider(BaseProvider):
     """Yahoo Finance provider — free, no API key required."""
-
-    QUERY_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
-    SEARCH_URL = "https://query2.finance.yahoo.com/v1/finance/search"
-
-    HEADERS = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
-    }
 
     # Major US tickers to scan for movers (S&P 100 subset + popular names)
     MOVER_TICKERS = [
@@ -57,81 +89,52 @@ class YahooFinanceProvider(BaseProvider):
         "SAE.TA": "Shufersal", "ENOG.TA": "Energean", "NXSN.TA": "Next Vision",
     }
 
+    def __init__(self, client: Optional[YahooClient] = None):
+        # No BaseProvider.__init__: this provider has no httpx client of its own.
+        self.api_key = None
+        self._client = client
+        self._owns_client = client is None
+
+    @property
+    def client(self) -> YahooClient:
+        """The connector client; the default one is built on first use."""
+        if self._client is None:
+            self._client = YahooClient(
+                YahooClientConfig(
+                    requests_per_second=settings.yahoo_requests_per_second,
+                    max_concurrency=settings.yahoo_max_concurrency,
+                )
+            )
+        return self._client
+
+    async def close(self):
+        """Close the connector client if this provider built it."""
+        if self._owns_client and self._client is not None:
+            await self._client.aclose()
+
     def supports_symbol(self, symbol: str, asset_type: str = "stock") -> bool:
         """Yahoo supports stocks, ETFs, indices — everything except crypto (use CoinGecko)."""
         return asset_type in ("stock", "etf", "index", "fund")
 
     async def get_quote(self, symbol: str) -> Dict:
-        """Get quote from Yahoo Finance."""
-        url = self.QUERY_URL.format(symbol=symbol.upper())
-        params = {"interval": "1d", "range": "1d"}
-
-        response = await self.client.get(url, params=params, headers=self.HEADERS)
-        response.raise_for_status()
-        data = response.json()
-
-        result = data.get("chart", {}).get("result")
-        if not result:
-            raise ValueError(f"No Yahoo data for {symbol}")
-
-        meta = result[0].get("meta", {})
-        currency, factor = _normalize(meta.get("currency"))
-        price = meta.get("regularMarketPrice", 0)
-        prev_close = meta.get("chartPreviousClose", meta.get("previousClose", 0))
-        # Percentage is computed in the raw unit so it is unaffected by the factor.
-        raw_change = round(price - prev_close, 2) if prev_close else 0
-        change_pct = round((raw_change / prev_close) * 100, 2) if prev_close else 0
-        if factor == 1.0:
-            change = raw_change
-        else:
-            price = round(price * factor, 6)
-            change = round(raw_change * factor, 6)
-
-        rmt = meta.get("regularMarketTime")
-        market_time = (
-            datetime.fromtimestamp(rmt, tz=timezone.utc).isoformat()
-            if isinstance(rmt, (int, float)) and rmt
-            else None
-        )
-
-        return {
-            "symbol": symbol.upper(),
-            "price": price,
-            "change": change,
-            "changePercent": change_pct,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "marketTime": market_time,
-            "exchangeTimezone": meta.get("exchangeTimezoneName"),
-            "currency": currency,
-            "unitFactor": factor,
-            "exchange": meta.get("fullExchangeName", meta.get("exchangeName", "")),
-            "source": "yahoo",
-        }
+        """Quote in major units. No usable price raises `connectors.BadData`."""
+        symbol = symbol.upper()
+        return _quote_dict(symbol, await self.client.get_quote(symbol))
 
     async def get_chart_meta(self, symbol: str) -> Optional[Dict]:
-        """Chart metadata (normalized currency, venue). None if Yahoo has no data.
-
-        Raises httpx.HTTPError on network failure.
-        """
-        url = self.QUERY_URL.format(symbol=symbol.upper())
-        response = await self.client.get(
-            url, params={"interval": "1d", "range": "1d"}, headers=self.HEADERS
-        )
-        if response.status_code == 404:
+        """Chart metadata (normalized currency, venue). None if Yahoo has no data."""
+        try:
+            chart = await self.client.get_chart(symbol.upper(), range_="1d")
+        except NotFound:
             return None
-        response.raise_for_status()
-        result = response.json().get("chart", {}).get("result")
-        if not result:
-            return None
-        meta = result[0].get("meta", {})
-        currency, factor = _normalize(meta.get("currency"))
+        meta = chart.meta
         return {
-            "currency": currency,
-            "unitFactor": factor,
-            "exchangeName": meta.get("exchangeName"),
-            "fullExchangeName": meta.get("fullExchangeName"),
-            "instrumentType": meta.get("instrumentType"),
-            "longName": meta.get("longName"),
+            "currency": meta.currency or "USD",
+            "unitFactor": meta.unit_factor,
+            "exchangeName": meta.exchange_name,
+            "fullExchangeName": meta.full_exchange_name,
+            "instrumentType": meta.instrument_type,
+            "longName": meta.long_name,
         }
 
     async def get_quotes(self, symbols: List[str]) -> Dict[str, Dict]:
@@ -152,108 +155,68 @@ class YahooFinanceProvider(BaseProvider):
         pairs = await asyncio.gather(*(one(s) for s in symbols))
         return dict(p for p in pairs if p)
 
+    async def get_daily_bars(self, symbol: str, start: date) -> Chart:
+        """Daily bars from `start` to now, in major units."""
+        return await self.client.get_chart(symbol, start=start)
+
+    async def download_closes(self, symbols: List[str]) -> BulkCloses:
+        """A year of daily closes for many symbols at once (yfinance, unscaled)."""
+        return await download_closes(symbols, period="1y", chunk_size=100)
+
     async def get_historical_changes(self, symbol: str) -> Dict:
-        """
-        Get price change % over multiple periods: 1d, 1mo, 6mo.
-        Uses Yahoo chart endpoint with 6mo range, interval=1d.
-        """
-        url = self.QUERY_URL.format(symbol=symbol.upper())
-        params = {"interval": "1d", "range": "6mo"}
-
-        response = await self.client.get(url, params=params, headers=self.HEADERS)
-        response.raise_for_status()
-        data = response.json()
-
-        result = data.get("chart", {}).get("result")
-        if not result:
+        """Price change % over 1d, 1mo and 6mo, from six months of daily closes."""
+        try:
+            chart = await self.client.get_chart(symbol.upper(), range_="6mo")
+        except NotFound:
             return {}
 
-        meta = result[0].get("meta", {})
-        closes = result[0].get("indicators", {}).get("quote", [{}])[0].get("close", [])
-        # Filter out None values but keep index alignment
-        valid_closes = [c for c in closes if c is not None]
-
-        if not valid_closes:
+        closes = [bar.close for bar in chart.bars]
+        if not closes:
             return {}
 
-        current = meta.get("regularMarketPrice", valid_closes[-1])
+        current = chart.meta.regular_market_price
+        if current is None:
+            current = closes[-1]
 
         changes = {}
 
         # 1d change — use second-to-last close as yesterday's close
-        if len(valid_closes) >= 2:
-            prev = valid_closes[-2]
+        if len(closes) >= 2:
+            prev = closes[-2]
             if prev and prev > 0:
                 changes["change_1d"] = round((current - prev) / prev * 100, 2)
 
         # 1mo change (~21 trading days back)
-        if len(valid_closes) >= 21:
-            price_1m = valid_closes[-21]
+        if len(closes) >= 21:
+            price_1m = closes[-21]
             if price_1m and price_1m > 0:
                 changes["change_1m"] = round((current - price_1m) / price_1m * 100, 2)
 
         # 6mo change (first close in range)
-        price_6m = valid_closes[0]
+        price_6m = closes[0]
         if price_6m and price_6m > 0:
             changes["change_6m"] = round((current - price_6m) / price_6m * 100, 2)
 
         return changes
 
     async def get_fx_quote(self, currency: str) -> float:
-        """Live {currency}=X regularMarketPrice (units of currency per 1 USD).
+        """Live {currency}=X rate (units of currency per 1 USD).
 
-        Same symbol and units as get_fx_history. Raises on network failure or a
-        missing/non-positive price.
+        Same symbol and units as get_fx_history. No positive rate raises
+        `connectors.BadData`.
         """
-        url = self.QUERY_URL.format(symbol=f"{currency}=X")
-        response = await self.client.get(
-            url, params={"interval": "1d", "range": "1d"}, headers=self.HEADERS
-        )
-        response.raise_for_status()
-        result = (response.json().get("chart") or {}).get("result")
-        if not result:
-            raise ValueError(f"No FX quote returned for {currency}")
-        price = (result[0].get("meta") or {}).get("regularMarketPrice")
-        if not isinstance(price, (int, float)) or price <= 0:
-            raise ValueError(f"No FX quote returned for {currency}")
-        return float(price)
+        return await self.client.get_fx_rate(currency)
 
     async def get_fx_history(
         self, currency: str, start: date, end: date
     ) -> List[tuple]:
-        """Daily closes of {currency}=X (units of currency per 1 USD) for start..end inclusive."""
-        def _epoch(d: date) -> int:
-            return int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp())
+        """Daily closes of {currency}=X (units of currency per 1 USD) for start..end inclusive.
 
-        url = self.QUERY_URL.format(symbol=f"{currency}=X")
-        params = {
-            "interval": "1d",
-            "period1": _epoch(start),
-            "period2": _epoch(end + timedelta(days=1)),
-        }
-        response = await self.client.get(url, params=params, headers=self.HEADERS)
-        response.raise_for_status()
-        result = (response.json().get("chart") or {}).get("result")
-        if not result:
-            raise ValueError(f"No FX history returned for {currency}")
-
-        timestamps = result[0].get("timestamp") or []
-        closes = result[0].get("indicators", {}).get("quote", [{}])[0].get("close") or []
-        # Bars are midnight in the exchange's timezone (Europe/London), which is
-        # 23:00 UTC the previous day in summer; date them in that timezone.
-        meta = result[0].get("meta") or {}
-        try:
-            tz = ZoneInfo(meta.get("exchangeTimezoneName") or "UTC")
-        except (ZoneInfoNotFoundError, ValueError):
-            tz = timezone.utc
-        rows = [
-            (datetime.fromtimestamp(ts, tz).date(), float(close))
-            for ts, close in zip(timestamps, closes)
-            if close is not None and close > 0
-        ]
-        if not rows:
-            raise ValueError(f"No FX history returned for {currency}")
-        return rows
+        Bars are dated in the exchange's time zone. No points raises
+        `connectors.Incomplete`.
+        """
+        points = await self.client.get_fx_history(currency, start, end)
+        return [(point.date, point.rate) for point in points]
 
     async def get_movers(self, direction: str = "gainers", limit: int = 10) -> List[Dict]:
         """
@@ -286,63 +249,34 @@ class YahooFinanceProvider(BaseProvider):
 
     async def search_listings(self, query: str, limit: int = 10) -> List[Dict]:
         """Raw, unfiltered Yahoo search hits with the long name (used to link
-        the listings of one company). Raises httpx errors."""
-        params = {"q": query, "quotesCount": limit, "newsCount": 0, "listsCount": 0}
-        response = await self.client.get(
-            self.SEARCH_URL, params=params, headers=self.HEADERS
-        )
-        response.raise_for_status()
+        the listings of one company)."""
+        hits = await self.client.search(query, limit=limit)
         return [
             {
-                "symbol": (q.get("symbol") or "").upper(),
-                "exchange": q.get("exchange"),
-                "exchange_name": q.get("exchDisp"),
-                "quote_type": (q.get("quoteType") or "").upper(),
-                "long_name": q.get("longname"),
+                "symbol": hit.symbol.upper(),
+                "exchange": hit.exchange,
+                "exchange_name": hit.exchange_name,
+                "quote_type": hit.quote_type,
+                "long_name": hit.long_name,
             }
-            for q in response.json().get("quotes", [])
-            if q.get("symbol")
+            for hit in hits
         ]
 
     async def search(self, query: str, limit: int = 10) -> List[Dict]:
         """Search for assets by name or symbol."""
-        params = {
-            "q": query,
-            "quotesCount": limit,
-            "newsCount": 0,
-            "listsCount": 0,
-        }
-
-        response = await self.client.get(
-            self.SEARCH_URL, params=params, headers=self.HEADERS
-        )
-        response.raise_for_status()
-        data = response.json()
-
-        results = []
-        for quote in data.get("quotes", []):
-            qtype = quote.get("quoteType", "").upper()
-            if qtype not in ("EQUITY", "ETF", "MUTUALFUND", "INDEX", "CRYPTOCURRENCY"):
-                continue
-
-            asset_type = {
-                "EQUITY": "stock",
-                "ETF": "etf",
-                "MUTUALFUND": "fund",
-                "INDEX": "index",
-                "CRYPTOCURRENCY": "crypto",
-            }.get(qtype, "stock")
-
-            results.append({
-                "symbol": quote.get("symbol", ""),
-                "name": quote.get("shortname") or quote.get("longname", ""),
-                "exchange": quote.get("exchange", ""),
+        hits = await self.client.search(query, limit=limit)
+        return [
+            {
+                "symbol": hit.symbol,
+                "name": hit.short_name or hit.long_name or "",
+                "exchange": hit.exchange or "",
                 # Yahoo's display name for the venue ("NYSE", "Tel Aviv").
-                "exchange_name": quote.get("exchDisp"),
-                "asset_type": asset_type,
+                "exchange_name": hit.exchange_name,
+                "asset_type": _SEARCH_TYPES[hit.quote_type],
                 # Search hits carry no currency; never invent one (the
                 # quote / asset record is the source of truth).
-                "currency": quote.get("currency"),
-            })
-
-        return results
+                "currency": hit.currency,
+            }
+            for hit in hits
+            if hit.quote_type in _SEARCH_TYPES
+        ]
