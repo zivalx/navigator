@@ -1,4 +1,3 @@
-from .base import BaseProvider
 from .polygon import PolygonProvider
 from .finnhub import FinnhubProvider
 from .coingecko import CoinGeckoProvider
@@ -8,7 +7,6 @@ from .cnn import CNNFearGreedProvider
 from .alternative_me import AlternativeMeFearGreedProvider
 
 __all__ = [
-    "BaseProvider",
     "PolygonProvider",
     "FinnhubProvider",
     "CoinGeckoProvider",

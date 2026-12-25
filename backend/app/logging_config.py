@@ -11,7 +11,8 @@ from .config import settings
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 _HANDLER_NAME = "navigator-stderr"
 # Chatty libraries stay at WARNING unless something already set their level.
-_NOISY = ("httpx", "httpcore", "apscheduler", "sqlalchemy", "urllib3", "yfinance")
+_NOISY = ("httpx", "httpcore", "apscheduler", "sqlalchemy", "urllib3", "yfinance",
+          "connectors.common.source_client")
 
 
 def _resolve_level(name: str) -> int:

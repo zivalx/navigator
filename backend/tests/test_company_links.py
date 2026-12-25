@@ -67,7 +67,7 @@ def test_listings_cascade_with_company_and_are_ordered(db_session):
 
 
 # ---------------------------------------------------------------- link_symbol
-import httpx
+import connectors
 
 from app.models.asset import AssetType
 from app.providers.yahoo import YahooFinanceProvider
@@ -104,12 +104,12 @@ class FakeYahoo:
 
     async def get_chart_meta(self, symbol):
         if self.fail:
-            raise httpx.ConnectError("boom")
+            raise connectors.SourceDown("yahoo: down", source="yahoo")
         return self.metas.get(symbol)
 
     async def search_listings(self, query, limit=10):
         if self.fail:
-            raise httpx.ConnectError("boom")
+            raise connectors.SourceDown("yahoo: down", source="yahoo")
         self.queries.append(query)
         return list(self.rows)
 
@@ -244,22 +244,22 @@ async def test_relink_all_counts_stocks_only(db_session):
 
 
 @pytest.mark.asyncio
-async def test_get_chart_meta_returns_long_name():
+async def test_get_chart_meta_returns_long_name(web):
     body = {"chart": {"result": [{"meta": {"currency": "ILA", "longName": TEVA_NAME}}]}}
+    web.route("query1.finance.yahoo.com", "/v8/finance/chart/TEVA.TA", json=body)
     p = YahooFinanceProvider()
-    p.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=body)))
     assert (await p.get_chart_meta("TEVA.TA"))["longName"] == TEVA_NAME
 
 
 @pytest.mark.asyncio
-async def test_search_listings_is_raw_and_keeps_long_name():
+async def test_search_listings_is_raw_and_keeps_long_name(web):
     body = {"quotes": [
         {"symbol": "teva", "exchange": "NYQ", "exchDisp": "NYSE", "quoteType": "EQUITY", "longname": TEVA_NAME},
         {"symbol": "X", "exchange": "OPR", "quoteType": "OPTION"},
         {"exchange": "NYQ"},
     ]}
+    web.route("query2.finance.yahoo.com", "/v1/finance/search", json=body)
     p = YahooFinanceProvider()
-    p.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=body)))
     rows = await p.search_listings("TEVA")
     assert rows[0] == {"symbol": "TEVA", "exchange": "NYQ", "exchange_name": "NYSE",
                        "quote_type": "EQUITY", "long_name": TEVA_NAME}

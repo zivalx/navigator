@@ -1,4 +1,3 @@
-import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -8,6 +7,9 @@ from app.models.asset import Asset
 from app.providers.yahoo import YahooFinanceProvider
 from app.routers import alerts as alerts_router
 from app.routers import assets as assets_router
+
+
+YAHOO_HOST = "query1.finance.yahoo.com"
 
 
 @pytest.fixture()
@@ -74,11 +76,8 @@ def test_create_asset_unsupported_currency_422(api, db_session, monkeypatch):
     assert db_session.query(Asset).count() == 0
 
 
-def test_create_asset_yahoo_down_503(api, db_session, monkeypatch):
-    async def boom(self, symbol):
-        raise httpx.ConnectError("down")
-
-    monkeypatch.setattr(YahooFinanceProvider, "get_chart_meta", boom)
+def test_create_asset_yahoo_down_503(api, db_session, web):
+    web.route(YAHOO_HOST, "/v8/finance/chart/*", status=503, text="unavailable")
     r = api.post("/api/assets/", json=_body())
     assert r.status_code == 503
     assert r.json()["detail"] == "couldn't verify symbol, try again"
@@ -125,11 +124,8 @@ def test_alert_by_symbol_creates_tase_asset(api, db_session, monkeypatch):
     assert a.exchange == "Tel Aviv"
 
 
-def test_create_asset_non_json_yahoo_body_503(api, db_session, monkeypatch):
-    async def bad_body(self, symbol):
-        raise ValueError("Expecting value")
-
-    monkeypatch.setattr(YahooFinanceProvider, "get_chart_meta", bad_body)
+def test_create_asset_non_json_yahoo_body_503(api, db_session, web):
+    web.route(YAHOO_HOST, "/v8/finance/chart/*", text="<html>not json</html>")
     r = api.post("/api/assets/", json=_body())
     assert r.status_code == 503
     assert r.json()["detail"] == "couldn't verify symbol, try again"

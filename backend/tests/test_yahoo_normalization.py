@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 
+import connectors
 import httpx
 import pytest
 
@@ -18,10 +19,15 @@ def _chart_body(meta, timestamps=None, closes=None):
     return {"chart": {"result": [result]}}
 
 
-def _provider(handler):
-    provider = YahooFinanceProvider()
-    provider.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    return provider
+YAHOO_HOST = "query1.finance.yahoo.com"
+YAHOO_SEARCH_HOST = "query2.finance.yahoo.com"
+
+
+def _provider(web, handler):
+    """A provider whose Yahoo chart and search requests all go to `handler`."""
+    web.route(YAHOO_HOST, "/v8/finance/chart/*", handler=handler)
+    web.route(YAHOO_SEARCH_HOST, "/v1/finance/search", handler=handler)
+    return YahooFinanceProvider()
 
 
 TLV_META = {
@@ -33,8 +39,8 @@ TLV_META = {
 
 
 @pytest.mark.asyncio
-async def test_get_quote_normalizes_agorot():
-    provider = _provider(lambda req: httpx.Response(200, json=_chart_body(TLV_META)))
+async def test_get_quote_normalizes_agorot(web):
+    provider = _provider(web, lambda req: httpx.Response(200, json=_chart_body(TLV_META)))
     quote = await provider.get_quote("TEVA.TA")
     assert quote["price"] == 65.12
     assert quote["change"] == pytest.approx(1.12)
@@ -44,9 +50,9 @@ async def test_get_quote_normalizes_agorot():
 
 
 @pytest.mark.asyncio
-async def test_get_quote_usd_unchanged():
+async def test_get_quote_usd_unchanged(web):
     meta = {"currency": "USD", "regularMarketPrice": 150.0, "chartPreviousClose": 148.0}
-    provider = _provider(lambda req: httpx.Response(200, json=_chart_body(meta)))
+    provider = _provider(web, lambda req: httpx.Response(200, json=_chart_body(meta)))
     quote = await provider.get_quote("AAPL")
     assert quote["unitFactor"] == 1.0
     assert quote["price"] == 150.0
@@ -55,14 +61,14 @@ async def test_get_quote_usd_unchanged():
 
 
 @pytest.mark.asyncio
-async def test_get_chart_meta_tlv():
+async def test_get_chart_meta_tlv(web):
     seen = {}
 
     def handler(req):
         seen["params"] = dict(req.url.params)
         return httpx.Response(200, json=_chart_body(TLV_META))
 
-    meta = await _provider(handler).get_chart_meta("TEVA.TA")
+    meta = await _provider(web, handler).get_chart_meta("TEVA.TA")
     assert meta["currency"] == "ILS"
     assert meta["unitFactor"] == 0.01
     assert meta["exchangeName"] == "TLV"
@@ -72,20 +78,20 @@ async def test_get_chart_meta_tlv():
 
 
 @pytest.mark.asyncio
-async def test_get_chart_meta_none_on_404_and_empty():
-    p404 = _provider(lambda req: httpx.Response(404, json={}))
+async def test_get_chart_meta_none_on_404_and_empty(web):
+    p404 = _provider(web, lambda req: httpx.Response(404, json={}))
     assert await p404.get_chart_meta("NOPE") is None
-    pempty = _provider(lambda req: httpx.Response(200, json={"chart": {"result": None}}))
+    pempty = _provider(web, lambda req: httpx.Response(200, json={"chart": {"result": None}}))
     assert await pempty.get_chart_meta("NOPE") is None
 
 
 @pytest.mark.asyncio
-async def test_get_chart_meta_raises_on_network_failure():
+async def test_get_chart_meta_raises_on_network_failure(web):
     def handler(req):
         raise httpx.ConnectError("boom")
 
-    with pytest.raises(httpx.HTTPError):
-        await _provider(handler).get_chart_meta("AAPL")
+    with pytest.raises(connectors.SourceDown):
+        await _provider(web, handler).get_chart_meta("AAPL")
 
 
 @pytest.mark.asyncio
@@ -105,20 +111,20 @@ async def test_quote_cache_key_is_v2(db_session, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_search_does_not_invent_usd_currency():
+async def test_search_does_not_invent_usd_currency(web):
     """Yahoo search results carry no currency; a TASE hit must not come
     back labelled USD (callers take the currency from the quote)."""
     body = {"quotes": [
         {"symbol": "TEVA.TA", "shortname": "TEVA", "exchange": "TLV", "quoteType": "EQUITY"},
     ]}
-    provider = _provider(lambda req: httpx.Response(200, json=body))
+    provider = _provider(web, lambda req: httpx.Response(200, json=body))
     [hit] = await provider.search("teva")
     assert hit["symbol"] == "TEVA.TA"
     assert hit["currency"] is None
 
 
 @pytest.mark.asyncio
-async def test_yahoo_quote_carries_market_time():
+async def test_yahoo_quote_carries_market_time(web):
     meta = {
         "currency": "USD",
         "regularMarketPrice": 150.0,
@@ -126,14 +132,14 @@ async def test_yahoo_quote_carries_market_time():
         "regularMarketTime": 1763740800,
         "exchangeTimezoneName": "America/New_York",
     }
-    provider = _provider(lambda req: httpx.Response(200, json=_chart_body(meta)))
+    provider = _provider(web, lambda req: httpx.Response(200, json=_chart_body(meta)))
     quote = await provider.get_quote("AAPL")
     assert quote["marketTime"] == "2025-11-21T16:00:00+00:00"
     assert quote["exchangeTimezone"] == "America/New_York"
 
 
 @pytest.mark.asyncio
-async def test_provider_timestamps_are_aware_utc():
+async def test_provider_timestamps_are_aware_utc(web):
     from app.providers.coingecko import CoinGeckoProvider
     from app.providers.finnhub import FinnhubProvider
     from app.providers.polygon import PolygonProvider
@@ -141,19 +147,18 @@ async def test_provider_timestamps_are_aware_utc():
     def parse(v):
         return v if isinstance(v, datetime) else datetime.fromisoformat(v)
 
-    def client(body):
-        return httpx.AsyncClient(
-            transport=httpx.MockTransport(lambda req: httpx.Response(200, json=body))
-        )
-
-    y = _provider(lambda req: httpx.Response(200, json=_chart_body(
+    y = _provider(web, lambda req: httpx.Response(200, json=_chart_body(
         {"currency": "USD", "regularMarketPrice": 1.0, "chartPreviousClose": 1.0})))
+    web.route("api.coingecko.com", "/api/v3/simple/price",
+              json={"bitcoin": {"usd": 100.0, "usd_24h_change": 1.0, "usd_24h_vol": 5}})
     cg = CoinGeckoProvider()
-    cg.client = client({"bitcoin": {"usd": 100.0, "usd_24h_change": 1.0, "usd_24h_vol": 5}})
+    web.route("api.polygon.io", "/v2/aggs/ticker/AAPL/prev",
+              json={"status": "OK", "results": [
+                  {"c": 2.0, "o": 1.0, "h": 2.0, "l": 1.0, "v": 5, "t": 1763740800000}]})
     pg = PolygonProvider(api_key="k")
-    pg.client = client({"status": "OK", "results": [{"c": 2.0, "o": 1.0, "t": 1763740800000}]})
+    web.route("finnhub.io", "/api/v1/quote",
+              json={"c": 2.0, "d": 1.0, "dp": 1.0, "t": 1763740800})
     fh = FinnhubProvider(api_key="k")
-    fh.client = client({"c": 2.0, "d": 1.0, "dp": 1.0, "t": 1763740800})
 
     for q in (await y.get_quote("AAPL"), await cg.get_quote("BTC"),
               await pg.get_quote("AAPL"), await fh.get_quote("AAPL")):

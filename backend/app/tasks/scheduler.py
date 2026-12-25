@@ -3,7 +3,8 @@ from collections import Counter
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-import httpx
+import connectors
+from connectors.yahoo import YIELD_SCALES
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
@@ -18,12 +19,14 @@ from ..models.maintenance import (
     ALERTS_CONVERTED_MARKER,
     CUTOVER_MARKER,
     FX_REBUILD_MARKER,
+    YIELD_ALERTS_CONVERTED_MARKER,
+    YIELD_CUTOVER_MARKER,
     get_marker,
     set_marker,
 )
 from ..models.price import FxDailyRate, PriceSnapshot
 from ..models.portfolio_snapshot import PortfolioSnapshot
-from ..services.currency_units import normalize_quote_currency
+from ..providers.yahoo import YahooFinanceProvider
 from ..services.eod import eod_quote_time, upsert_eod
 from ..services.fx_history import refresh_fx_history
 from ..services.sessions import (
@@ -48,11 +51,6 @@ from . import leader
 from .heartbeat import heartbeat
 
 logger = logging.getLogger(__name__)
-
-YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
-YAHOO_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
-}
 
 NEW_YORK = "America/New_York"
 # Cron jobs run in New York time; everything else in UTC. A missed run within
@@ -309,16 +307,8 @@ def _catchup_start(
     return max(start, now - timedelta(days=CATCHUP_MAX_DAYS))
 
 
-def _bar_zone(meta: dict, exchange: str) -> ZoneInfo:
-    name = meta.get("exchangeTimezoneName") or SESSION_TABLE.get(exchange, ("UTC",))[0]
-    try:
-        return ZoneInfo(name)
-    except Exception:  # noqa: BLE001
-        return ZoneInfo("UTC")
-
-
 def _bar_row_time(
-    exchange: str, trade_date: date, bar_ts: datetime, local_today: date, now: datetime
+    exchange: str, trade_date: date, local_today: date, now: datetime
 ) -> datetime | None:
     """The `ts` to store for a daily bar, or None if the bar is not a finished
     session day (today's in-progress bar, a day with no session)."""
@@ -329,7 +319,11 @@ def _bar_row_time(
             return None
         return datetime.combine(trade_date, dt_time(23, 59, 59), tzinfo=timezone.utc)
     if exchange == "other":
-        return None if trade_date >= local_today else bar_ts
+        if trade_date >= local_today:
+            return None
+        # No session calendar. Valuation picks rows by the UTC date of `ts`, so
+        # it must be `trade_date`: noon UTC, never in the future.
+        return min(datetime.combine(trade_date, dt_time(12, 0), tzinfo=timezone.utc), now)
     bounds = session_bounds(exchange, trade_date)
     if bounds is None:  # no session that day: nothing to record
         return None
@@ -340,12 +334,12 @@ def _bar_row_time(
 
 
 async def _catchup_asset(
-    db, client: httpx.AsyncClient, asset: Asset, now: datetime
+    db, provider: YahooFinanceProvider, asset: Asset, now: datetime
 ) -> int | None:
     """Insert the missing EOD rows for one asset from Yahoo daily bars; never
     overwrites. Returns the number of bars offered to the insert, or None when
-    Yahoo has no data for the asset (HTTP 404 or a chart.error body: delisted,
-    or listed under another id). Other HTTP errors raise."""
+    Yahoo has no data for the asset (`connectors.NotFound`: delisted, or listed
+    under another id). Other source errors raise."""
     first, last = (
         db.query(func.min(PriceSnapshot.trade_date), func.max(PriceSnapshot.trade_date))
         .filter(PriceSnapshot.asset_id == asset.id, PriceSnapshot.trade_date.isnot(None))
@@ -357,51 +351,30 @@ async def _catchup_asset(
     yahoo_symbol = asset.symbol.upper()
     if asset.asset_type.value == "crypto" and "-" not in yahoo_symbol:
         yahoo_symbol = f"{yahoo_symbol}-USD"
-    response = await client.get(
-        YAHOO_CHART_URL.format(symbol=yahoo_symbol),
-        params={
-            "interval": "1d",
-            "period1": int(start.timestamp()),
-            "period2": int(now.timestamp()),
-        },
-        headers=YAHOO_HEADERS,
-    )
-    if response.status_code == 404:
-        return None
-    if 400 <= response.status_code < 500 and response.status_code != 429:  # 429 stays a failure
-        try:
-            error_body = response.json()
-        except ValueError:
-            error_body = None
-        if isinstance(error_body, dict) and (error_body.get("chart") or {}).get("error"):
-            return None  # Yahoo says it has no such symbol
-    response.raise_for_status()
-    chart = response.json().get("chart") or {}
-    result = chart.get("result")
-    if chart.get("error") or not result:
+    start_date = start.date()
+    try:
+        chart = await provider.get_daily_bars(yahoo_symbol, start_date)
+    except connectors.NotFound:
         return None
 
-    meta = result[0].get("meta", {})
-    timestamps = result[0].get("timestamp") or []
-    closes = (result[0].get("indicators", {}).get("quote") or [{}])[0].get("close") or []
-    currency, factor = normalize_quote_currency(meta.get("currency"))
     exchange = classify(asset)
-    zone = ZoneInfo("UTC") if exchange == "crypto" else _bar_zone(meta, exchange)
+    # The connector reports "UTC" when Yahoo names no time zone.
+    zone = ZoneInfo("UTC" if exchange == "crypto" else chart.meta.exchange_tz)
+    currency = chart.meta.currency or "USD"
     local_today = now.astimezone(zone).date()
 
     written = 0
-    for raw_ts, close in zip(timestamps, closes):
-        if close is None:
+    for bar in chart.bars:
+        trade_date = bar.date
+        if trade_date < start_date:  # the connector asks one day early
             continue
-        bar_ts = datetime.fromtimestamp(raw_ts, tz=timezone.utc)
-        trade_date = bar_ts.astimezone(zone).date()
-        row_ts = _bar_row_time(exchange, trade_date, bar_ts, local_today, now)
+        row_ts = _bar_row_time(exchange, trade_date, local_today, now)
         if row_ts is None:
             continue
         upsert_eod(
             db,
             asset,
-            price=round(close * factor, 6) if factor != 1.0 else close,
+            price=bar.close,  # already in major units
             currency=currency,
             ts=row_ts,
             trade_date=trade_date,
@@ -583,13 +556,14 @@ async def eod_catchup() -> None:
         failed_ids: set[str] = set()
         no_data_ids: set[str] = set()
         inserted = 0
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        provider = YahooFinanceProvider()
+        try:
             for asset_id in asset_ids:
                 asset = db.query(Asset).filter(Asset.id == asset_id).first()
                 if not asset:
                     continue
                 try:
-                    offered = await _catchup_asset(db, client, asset, now)
+                    offered = await _catchup_asset(db, provider, asset, now)
                 except Exception as e:  # noqa: BLE001
                     db.rollback()
                     failed += 1
@@ -603,6 +577,8 @@ async def eod_catchup() -> None:
                     logger.info("EOD catch-up: no Yahoo data for %s (asset %s)", asset.symbol, asset_id)
                 else:
                     inserted += offered
+        finally:
+            await provider.close()
 
         # Portfolio rows use each day's stored FX rate; refresh it first.
         await _refresh_fx_history_safely(db)
@@ -637,6 +613,22 @@ async def eod_catchup() -> None:
         db.close()
 
 
+def _pause_window(db, cutover_marker: str, converted_marker: str) -> datetime | None:
+    """The cutover time while its pause holds (cutover set, conversion not), else None."""
+    cutover = get_marker(db, cutover_marker)
+    if cutover is None or get_marker(db, converted_marker) is not None:
+        return None
+    return cutover.replace(tzinfo=timezone.utc) if cutover.tzinfo is None else cutover
+
+
+def _created_before(alert: PriceAlert, cutover: datetime) -> bool:
+    created = alert.created_at
+    if created is not None and created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    # NULL created_at counts as pre-cutover (same as the conversion scripts).
+    return created is None or created < cutover
+
+
 async def evaluate_price_alerts() -> None:
     """Evaluate all active price alerts against the latest quotes.
 
@@ -659,13 +651,11 @@ async def evaluate_price_alerts() -> None:
         # BEFORE the alerts are loaded: if the audit commits its conversion
         # while this run awaits quotes, the rows loaded here are still in the
         # old unit, so the pause must hold for the whole run.
-        cutover = get_marker(db, CUTOVER_MARKER)
-        pause_active = (
-            cutover is not None
-            and get_marker(db, ALERTS_CONVERTED_MARKER) is None
-        )
-        if pause_active and cutover.tzinfo is None:
-            cutover = cutover.replace(tzinfo=timezone.utc)
+        cutover = _pause_window(db, CUTOVER_MARKER, ALERTS_CONVERTED_MARKER)
+        # Same for ^TNX/^TYX: quotes are now in percent (x0.1), thresholds
+        # set before the yield cutover are still x10 until
+        # scripts.convert_yield_alerts --apply.
+        yield_cutover = _pause_window(db, YIELD_CUTOVER_MARKER, YIELD_ALERTS_CONVERTED_MARKER)
 
         alerts = (
             db.query(PriceAlert)
@@ -690,6 +680,7 @@ async def evaluate_price_alerts() -> None:
             raise
 
         paused_symbols: set[str] = set()
+        paused_yield_symbols: set[str] = set()
         now = _utcnow()
         # symbol -> is_alertable reason: the unit of the batch failure rule.
         reasons: dict[str, str] = {}
@@ -709,14 +700,15 @@ async def evaluate_price_alerts() -> None:
             if not alertable:
                 continue
 
-            if pause_active and quote.get("unitFactor", 1.0) != 1.0:
-                created = alert.created_at
-                if created is not None and created.tzinfo is None:
-                    created = created.replace(tzinfo=timezone.utc)
-                # NULL created_at counts as pre-cutover (same as the audit).
-                if created is None or created < cutover:
-                    paused_symbols.add(alert.asset.symbol)
-                    continue
+            if (cutover is not None and quote.get("unitFactor", 1.0) != 1.0
+                    and _created_before(alert, cutover)):
+                paused_symbols.add(symbol)
+                continue
+            if (yield_cutover is not None
+                    and symbol.upper() in YIELD_SCALES
+                    and _created_before(alert, yield_cutover)):
+                paused_yield_symbols.add(symbol)
+                continue
 
             price = quote["price"]
 
@@ -744,6 +736,11 @@ async def evaluate_price_alerts() -> None:
             logger.warning(
                 "paused pre-cutover alerts until audit --apply: %s",
                 sorted(paused_symbols),
+            )
+        if paused_yield_symbols:
+            logger.warning(
+                "paused pre-cutover yield alerts until convert_yield_alerts --apply: %s",
+                sorted(paused_yield_symbols),
             )
         # Neutral outcomes (a holiday's previous-session quote, a fund) are
         # expected: INFO, not part of the warning count.
@@ -808,16 +805,17 @@ async def quote_refresh() -> None:
 
 async def movers_refresh() -> None:
     """Pre-warm the US and IL movers caches so the fresh keys rarely expire
-    under a user. Raises when neither region produced data (heartbeat error)."""
+    under a user. Raises when any region's scan failed (heartbeat error)."""
     db = SessionLocal()
     service = MarketDataService(db)
     try:
-        results = [await service.refresh_movers(region) for region in ("US", "IL")]
+        results = {region: await service.refresh_movers(region) for region in ("US", "IL")}
     finally:
         await service.close()
         db.close()
-    if not any(results):
-        raise RuntimeError("movers_refresh: no region produced data")
+    failed = [region for region, ok in results.items() if not ok]
+    if failed:
+        raise RuntimeError("movers_refresh: failed for " + ", ".join(failed))
 
 
 async def notify_triggered_alerts(db) -> None:

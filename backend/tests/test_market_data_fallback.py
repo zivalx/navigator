@@ -5,12 +5,15 @@ snapshot. That snapshot must be flagged `stale` (with its age) and must NOT
 fabricate a 0.00 daily change, so a weeks-old close is never presented as a
 live, flat-day quote.
 """
+import asyncio
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import connectors
 import pytest
 
+from app.config import settings
 from app.models.asset import Asset, AssetType, Currency, MarketRegion
 from app.models.price import PriceSnapshot
 from app.providers import FinnhubProvider, PolygonProvider
@@ -233,3 +236,140 @@ async def test_yahoo_crypto_fallback_does_not_double_suffix(db_session, monkeypa
     quote = await service.get_quote("BTC-USD")
     assert asked == ["BTC-USD"]
     assert quote["symbol"] == "BTC-USD"
+
+
+def _unkeyed_service(db, monkeypatch):
+    """Real Yahoo and CoinGecko adapters over the `web` fake, no keyed
+    providers. Returns (service, cached) where cached records cache writes."""
+    cached = []
+
+    async def _miss(*args, **kwargs):
+        return None
+
+    async def _set(key, value, ttl=None):
+        cached.append(key)
+
+    monkeypatch.setattr("app.services.market_data.cache.get", _miss)
+    monkeypatch.setattr("app.services.market_data.cache.set", _set)
+    service = MarketDataService(db)
+    service.polygon = service.finnhub = service.alphavantage = None
+    return service, cached
+
+
+def _yahoo_503(web, symbol):
+    web.route("query1.finance.yahoo.com", f"/v8/finance/chart/{symbol}",
+              text="unavailable", status=503)
+
+
+@pytest.mark.asyncio
+async def test_yahoo_cooling_down_falls_back_to_db(web, db_session, monkeypatch):
+    asset = make_asset(db_session, symbol="EEE")
+    db_session.add(PriceSnapshot(
+        id=str(uuid.uuid4()), asset_id=asset.id, price=42.0, currency=Currency.USD,
+        timestamp=NOW - timedelta(hours=1), source="eod_snapshot",
+    ))
+    db_session.commit()
+    connectors.configure(policy=connectors.BreakerPolicy(failure_threshold=1))
+    service, _ = _unkeyed_service(db_session, monkeypatch)
+    _yahoo_503(web, "EEE")
+    with pytest.raises(connectors.SourceError):
+        await service.yahoo.get_quote("EEE")
+    requests = len(web.calls)
+    with pytest.raises(connectors.SourceCoolingDown):
+        await service.yahoo.get_quote("EEE")
+
+    quote = await service.get_quote("EEE")
+
+    assert len(web.calls) == requests
+    assert quote["source"] == "db_cache"
+    assert quote["stale"] is True
+    assert quote["price"] == 42.0
+
+
+@pytest.mark.asyncio
+async def test_zero_price_is_never_returned(web, db_session, monkeypatch):
+    service, cached = _unkeyed_service(db_session, monkeypatch)
+    web.route("api.coingecko.com", "/api/v3/simple/price", json={"bitcoin": {"usd": 0}})
+    _yahoo_503(web, "BTC-USD")
+
+    with pytest.raises(ValueError, match="Could not fetch quote"):
+        await service.get_quote("BTC", "crypto")
+
+    assert cached == []
+
+
+@pytest.mark.asyncio
+async def test_polygon_movers_with_nothing_usable_fall_back_to_yahoo(
+    web, db_session, monkeypatch
+):
+    """Before the open Polygon snapshots carry no day close: every ticker is
+    skipped, so the next provider must be asked."""
+    service, cached = _unkeyed_service(db_session, monkeypatch)
+    service.polygon = PolygonProvider(api_key="test-key")
+    web.route("api.polygon.io", "/v2/snapshot/locale/us/markets/stocks/*",
+              json={"status": "OK", "tickers": [{"ticker": "AAA", "day": {}, "prevDay": {"c": 1}}]})
+    mover = {"symbol": "AAPL", "price": 1.0}
+
+    async def _yahoo_movers(limit):
+        return {"gainers": [mover], "losers": [mover]}
+
+    monkeypatch.setattr(service.yahoo, "get_us_movers", _yahoo_movers)
+
+    await service._fetch_and_cache_movers()
+
+    assert "movers:gainers" in cached and "movers:losers" in cached
+
+
+async def _never_in_time(*args, **kwargs):
+    """A call still queued for its pacing slot (a real sleep, not the harness's)."""
+    await asyncio.sleep(10)
+
+
+def _finnhub_quote(web):
+    web.route("finnhub.io", "/api/v1/quote", json={"c": 10.0, "t": 1766000000})
+
+
+@pytest.mark.asyncio
+async def test_slow_polygon_slot_falls_through_to_finnhub(web, db_session, monkeypatch, caplog):
+    make_asset(db_session, symbol="FFF")
+    monkeypatch.setattr(settings, "provider_wait_seconds", 0.05)
+    service, _ = _unkeyed_service(db_session, monkeypatch)
+    service.polygon = PolygonProvider(api_key="test-key")
+    service.finnhub = FinnhubProvider(api_key="test-key")
+    monkeypatch.setattr(service.polygon, "get_quote", _never_in_time)
+    _yahoo_503(web, "FFF")
+    _finnhub_quote(web)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.market_data"):
+        quote = await asyncio.wait_for(service.get_quote("FFF", "stock"), 2)
+
+    assert quote["source"] == "finnhub"
+    assert "Polygon: TimeoutError" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_slow_coingecko_falls_back_to_yahoo(web, db_session, monkeypatch):
+    monkeypatch.setattr(settings, "provider_wait_seconds", 0.05)
+    service, _ = _unkeyed_service(db_session, monkeypatch)
+    monkeypatch.setattr(service.coingecko, "get_quote", _never_in_time)
+
+    async def _yahoo(symbol):
+        return {"symbol": symbol, "price": 1.0, "currency": "USD"}
+
+    monkeypatch.setattr(service.yahoo, "get_quote", _yahoo)
+
+    quote = await asyncio.wait_for(service.get_quote("BTC", "crypto"), 2)
+
+    assert quote["source"] == "yahoo"
+
+
+@pytest.mark.asyncio
+async def test_slow_finnhub_counts_as_failed(web, db_session, monkeypatch):
+    monkeypatch.setattr(settings, "provider_wait_seconds", 0.05)
+    service, _ = _unkeyed_service(db_session, monkeypatch)
+    service.finnhub = FinnhubProvider(api_key="test-key")
+    monkeypatch.setattr(service.finnhub, "get_quote", _never_in_time)
+    _yahoo_503(web, "GGG")
+
+    with pytest.raises(ValueError, match="Finnhub: TimeoutError"):
+        await asyncio.wait_for(service.get_quote("GGG", "stock"), 2)

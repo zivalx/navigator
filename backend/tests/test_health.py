@@ -8,12 +8,14 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
+from app.config import settings
 from app.database import get_db
 from app.models.alert import AlertRule, PriceAlert
 from app.models.asset import Asset, AssetType, Currency, MarketRegion
 from app.models.holding import HoldingLot
 from app.models.job_heartbeat import JobHeartbeat
 from app.models.price import PriceSnapshot
+from app.models.source_status import SourceStatusRow
 from app.routers import health as health_router
 from app.services import health as hs
 from app.services.health import Check, JOB_LIMITS, deep_checks, overall_status
@@ -508,3 +510,101 @@ def test_one_failed_send_retried_next_cycle_is_not_flagged(db_session):
     healthy(db_session)
     alert(db_session, us(db_session), triggered_at=NOW - timedelta(minutes=20))  # unsent for 20 min
     assert deep_checks(db_session, NOW)["alert_delivery"].ok
+
+
+# ---------------------------------------------------------------------------
+# per-source status (connectors circuit breaker)
+# ---------------------------------------------------------------------------
+
+def source(db, name, **kw):
+    db.add(SourceStatusRow(source=name, **kw))
+    db.commit()
+
+
+def failing(db, name="yahoo", **kw):
+    source(db, name, state="down", consecutive_failures=2, last_failure_class="SourceDown",
+           last_failure_at=NOW - timedelta(minutes=3),
+           last_error="HTTP 503 https://example.test/x?apikey=sekrit", **kw)
+
+
+def test_sources_section_lists_rows(client_deep, db_session):
+    healthy(db_session)
+    source(db_session, "polygon", last_success_at=NOW - timedelta(minutes=2))
+    failing(db_session)
+    r = client_deep.get("/health/deep")
+    body = r.json()
+    assert list(body["sources"]) == ["polygon", "yahoo"]
+    assert body["sources"]["yahoo"] == {
+        "state": "down", "last_success_at": None, "last_failure_class": "SourceDown",
+        "last_failure_at": "2026-11-18T14:57:00+00:00", "consecutive_failures": 2,
+        "cooldown_until": None,
+    }
+    assert body["checks"]["source_polygon"] == {"ok": True, "detail": "ok, last success 2m ago"}
+    # below the breaker threshold a failing source is still usable: ok, detail says down
+    assert body["checks"]["source_yahoo"] == {
+        "ok": True, "detail": "down, 2 failure(s), last SourceDown 3m ago"}
+    assert "last_error" not in r.text and "sekrit" not in r.text
+
+
+def test_source_without_success_yet(db_session):
+    source(db_session, "yahoo")
+    assert deep_checks(db_session, NOW)["source_yahoo"] == Check(True, "ok, no success yet", False)
+
+
+def test_down_source_alone_does_not_degrade(client_deep, db_session):
+    healthy(db_session)
+    failing(db_session)
+    r = client_deep.get("/health/deep")
+    assert r.status_code == 200 and r.json()["status"] == "ok"
+
+
+def test_cooling_down_source_is_degraded_not_down(client_deep, db_session):
+    healthy(db_session)
+    failing(db_session, cooldown_until=NOW + timedelta(minutes=5))
+    r = client_deep.get("/health/deep")
+    assert r.status_code == 200 and r.json()["status"] == "degraded"
+    assert r.json()["checks"]["source_yahoo"]["ok"] is False
+
+
+def test_critical_source_cooling_down_is_down(client_deep, db_session, monkeypatch):
+    monkeypatch.setattr(settings, "critical_sources", " yahoo, ,polygon ")
+    assert settings.critical_sources_set == {"yahoo", "polygon"}
+    healthy(db_session)
+    failing(db_session, cooldown_until=NOW + timedelta(minutes=5))
+    r = client_deep.get("/health/deep")
+    assert r.status_code == 503 and r.json()["status"] == "down"
+
+
+def test_critical_source_down_below_threshold_stays_ok(client_deep, db_session, monkeypatch):
+    monkeypatch.setattr(settings, "critical_sources", "yahoo")
+    healthy(db_session)
+    failing(db_session)
+    r = client_deep.get("/health/deep")
+    assert r.status_code == 200 and r.json()["status"] == "ok"
+
+
+def test_cooling_down_detail(client_deep, db_session):
+    healthy(db_session)
+    failing(db_session, cooldown_until=NOW + timedelta(minutes=5))
+    body = client_deep.get("/health/deep").json()
+    detail = body["checks"]["source_yahoo"]["detail"]
+    assert detail == "cooling down, 5m left after SourceDown"
+    assert body["sources"]["yahoo"]["state"] == "cooling_down"
+
+
+def test_source_read_failure_is_an_empty_section(client_deep, db_session, caplog):
+    healthy(db_session)
+    db_session.execute(text("DROP TABLE source_status"))
+    db_session.commit()
+    r = client_deep.get("/health/deep")
+    assert r.status_code == 200 and r.json()["status"] == "ok"
+    assert r.json()["sources"] == {}
+    assert not any(k.startswith("source_") for k in r.json()["checks"])
+    assert "source status read failed" in caplog.text
+
+
+def test_sources_skipped_when_budget_spent(db_session, monkeypatch):
+    source(db_session, "yahoo")
+    ticks = iter([0.0] + [100.0] * 100)
+    monkeypatch.setattr(hs, "_monotonic", lambda: next(ticks))
+    assert "source_yahoo" not in deep_checks(db_session, NOW)

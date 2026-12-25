@@ -1,62 +1,53 @@
-from typing import Dict, List
-from datetime import datetime, timezone
-from .base import BaseProvider
+"""Finnhub stock quotes (fallback), as an adapter over `connectors.finnhub`.
+
+Connector errors (`connectors.SourceError` subclasses) propagate.
+"""
+from typing import Dict, Optional
+
+from connectors import BadData
+from connectors.finnhub import FinnhubClient, FinnhubClientConfig
 
 
-class FinnhubProvider(BaseProvider):
-    """Finnhub market data provider (fallback)."""
+class FinnhubProvider:
+    """Finnhub market data provider."""
 
-    BASE_URL = "https://finnhub.io/api/v1"
+    def __init__(self, api_key: str, client: Optional[FinnhubClient] = None):
+        self._api_key = api_key
+        self._client = client
+        self._owns_client = client is None
 
-    def supports_symbol(self, symbol: str, asset_type: str = "stock") -> bool:
-        """Finnhub supports stocks, forex, crypto."""
-        return asset_type in ["stock", "etf", "crypto", "forex"]
+    @property
+    def client(self) -> FinnhubClient:
+        """The connector client; the default one is built on first use."""
+        if self._client is None:
+            self._client = FinnhubClient(FinnhubClientConfig(api_key=self._api_key))
+        return self._client
+
+    async def close(self):
+        """Close the connector client if this provider built it."""
+        if self._owns_client and self._client is not None:
+            await self._client.aclose()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        await self.close()
 
     async def get_quote(self, symbol: str) -> Dict:
-        """Get quote from Finnhub."""
-        if not self.api_key:
-            raise ValueError("Finnhub API key not configured")
-
-        try:
-            url = f"{self.BASE_URL}/quote"
-            params = {
-                "symbol": symbol,
-                "token": self.api_key
-            }
-
-            response = await self.client.get(url, params=params)
-            response.raise_for_status()
-            data = response.json()
-
-            if data.get("c"):  # Current price
-                current_price = data["c"]
-                change = data.get("d", 0)  # Change
-                change_percent = data.get("dp", 0)  # Change percent
-
-                return {
-                    "symbol": symbol,
-                    "price": current_price,
-                    "change": round(change, 2),
-                    "changePercent": round(change_percent, 2),
-                    "timestamp": datetime.fromtimestamp(data.get("t", 0), tz=timezone.utc),
-                    "currency": "USD",
-                    "high": data.get("h", 0),
-                    "low": data.get("l", 0),
-                    "open": data.get("o", 0),
-                    "previousClose": data.get("pc", 0),
-                }
-            else:
-                raise ValueError(f"No data for symbol {symbol}")
-
-        except Exception as e:
-            raise ValueError(f"Finnhub API error: {str(e)}")
-
-    async def get_quotes(self, symbols: List[str]) -> Dict[str, Dict]:
-        """Get quotes for multiple symbols."""
-        results = {}
-        for symbol in symbols:
-            try:
-                results[symbol] = await self.get_quote(symbol)
-            except Exception:
-                continue
-        return results
+        """USD quote. No positive price raises a `connectors.SourceError`."""
+        q = await self.client.get_quote(symbol)
+        if q.price <= 0:
+            raise BadData("finnhub: no usable price", source="finnhub")
+        return {
+            "symbol": symbol,
+            "price": q.price,
+            "change": round(q.change or 0, 2),
+            "changePercent": round(q.change_percent or 0, 2),
+            "timestamp": q.timestamp,
+            "currency": "USD",
+            "high": q.high or 0,
+            "low": q.low or 0,
+            "open": q.open or 0,
+            "previousClose": q.previous_close or 0,
+        }

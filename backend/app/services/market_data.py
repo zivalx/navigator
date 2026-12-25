@@ -9,6 +9,7 @@ from ..providers import PolygonProvider, FinnhubProvider, CoinGeckoProvider, Yah
 from ..cache import cache
 from ..config import settings
 from .log_redaction import redact_secrets
+from .waits import bounded
 from ..models.asset import Asset, Currency
 from ..models.price import PriceSnapshot
 
@@ -20,6 +21,13 @@ MOVERS_STALE_TTL = 86400  # long-lived copy served while a refresh runs
 # region -> the one in-flight refresh task, shared by every waiting request.
 _MOVERS_INFLIGHT: Dict[str, "asyncio.Task[bool]"] = {}
 _BACKGROUND_TASKS: set = set()  # strong refs so fire-and-forget refreshes aren't GC'd
+
+
+def _reason(error: Exception) -> str:
+    # A timeout has no message of its own.
+    if isinstance(error, asyncio.TimeoutError):
+        return "TimeoutError"
+    return redact_secrets(error)
 
 
 class MarketDataService:
@@ -74,10 +82,10 @@ class MarketDataService:
         # Try crypto provider for crypto assets
         if asset_type == "crypto":
             try:
-                quote = await self.coingecko.get_quote(symbol)
+                quote = await bounded(self.coingecko.get_quote(symbol))
                 provider_used = "coingecko"
             except Exception as e:
-                errors.append(f"CoinGecko: {redact_secrets(e)}")
+                errors.append(f"CoinGecko: {_reason(e)}")
             if not quote:
                 # Yahoo crypto pair; the quote keeps the caller's symbol.
                 yahoo_symbol = symbol.upper() if "-" in symbol else f"{symbol.upper()}-USD"
@@ -99,20 +107,20 @@ class MarketDataService:
         # Try Polygon if configured (higher rate limits / more data)
         if not quote and asset_type in ["stock", "etf"] and self.polygon and usd_fallbacks_ok:
             try:
-                quote = await self.polygon.get_quote(symbol)
+                quote = await bounded(self.polygon.get_quote(symbol))
                 provider_used = "polygon"
                 logger.warning("FALLBACK [%s]: Yahoo failed, using Polygon. Errors: %s", symbol, "; ".join(errors))
             except Exception as e:
-                errors.append(f"Polygon: {redact_secrets(e)}")
+                errors.append(f"Polygon: {_reason(e)}")
 
         # Try Finnhub as last resort
         if not quote and self.finnhub and usd_fallbacks_ok:
             try:
-                quote = await self.finnhub.get_quote(symbol)
+                quote = await bounded(self.finnhub.get_quote(symbol))
                 provider_used = "finnhub"
                 logger.warning("FALLBACK [%s]: upstream providers failed, using Finnhub. Errors: %s", symbol, "; ".join(errors))
             except Exception as e:
-                errors.append(f"Finnhub: {redact_secrets(e)}")
+                errors.append(f"Finnhub: {_reason(e)}")
 
         if quote:
             quote["source"] = provider_used
@@ -203,31 +211,36 @@ class MarketDataService:
         await cache.set(key, data, ttl=MOVERS_TTL)
         await cache.set(f"{key}:stale", data, ttl=MOVERS_STALE_TTL)
 
-    async def _fetch_and_cache_movers(self) -> None:
+    async def _fetch_and_cache_movers(self) -> bool:
         """
         Fetch both gainers and losers and cache them.
         Alpha Vantage (1 call for both) → Polygon → Yahoo (curated fallback,
         one concurrent pass for both directions).
+
+        True when a provider's result was written. Otherwise nothing is
+        written, so the fresh and stale copies stay as they were.
         """
         # Try Alpha Vantage — one call gets both gainers + losers
         if self.alphavantage:
             try:
                 both = await self.alphavantage.get_all_movers()
-                if both.get("gainers") or both.get("losers"):
+                if both.get("gainers") and both.get("losers"):
                     await self._cache_movers("gainers", both["gainers"])
                     await self._cache_movers("losers", both["losers"])
-                    return
+                    return True
             except Exception as e:
                 logger.warning("FALLBACK [movers]: Alpha Vantage failed (%s)", redact_secrets(e))
 
         # Try Polygon for each direction
         if self.polygon:
             try:
-                for direction in ("gainers", "losers"):
-                    result = await self.polygon.get_movers(direction, 20)
-                    if result:
-                        await self._cache_movers(direction, result)
-                return
+                gainers = await self.polygon.get_movers("gainers", 20)
+                losers = await self.polygon.get_movers("losers", 20)
+                # Before the open no ticker has a day close: ask the next one.
+                if gainers and losers:
+                    await self._cache_movers("gainers", gainers)
+                    await self._cache_movers("losers", losers)
+                    return True
             except Exception as e:
                 logger.warning("FALLBACK [movers]: Polygon failed (%s)", redact_secrets(e))
 
@@ -235,34 +248,37 @@ class MarketDataService:
         try:
             both = await self.yahoo.get_us_movers(20)
             for direction in ("gainers", "losers"):
-                if both[direction]:
-                    await self._cache_movers(direction, both[direction])
+                await self._cache_movers(direction, both[direction])
             logger.warning("FALLBACK [movers]: using Yahoo curated list")
-            return
+            return True
         except Exception as e:
             logger.warning("FALLBACK [movers]: Yahoo also failed (%s)", redact_secrets(e))
 
         logger.warning("ALL PROVIDERS FAILED [movers]: no data available")
+        return False
 
-    async def _fetch_and_cache_il_movers(self) -> None:
+    async def _fetch_and_cache_il_movers(self) -> bool:
         """Tel Aviv movers. Yahoo only: Alpha Vantage and Polygon movers are
-        US-market lists priced in USD."""
+        US-market lists priced in USD.
+
+        True when the scan was written (one side may be empty). A failed or
+        incomplete scan writes nothing.
+        """
         try:
             both = await self.yahoo.get_il_movers(20)
         except Exception as e:
             logger.warning("ALL PROVIDERS FAILED [movers:IL]: Yahoo failed (%s)", redact_secrets(e))
-            return
+            return False
         for direction in ("gainers", "losers"):
             await self._cache_movers(direction, both[direction], region="IL")
+        return True
 
     async def _refresh_movers_once(self, region: str) -> bool:
-        """One fetch; never raises. True when the fresh keys were filled."""
+        """One fetch; never raises. True when a new scan was written."""
         try:
             if region == "IL":
-                await self._fetch_and_cache_il_movers()
-            else:
-                await self._fetch_and_cache_movers()
-            return await cache.get(f"movers:{'IL:' if region == 'IL' else ''}gainers") is not None
+                return await self._fetch_and_cache_il_movers()
+            return await self._fetch_and_cache_movers()
         except Exception as e:
             logger.warning("movers refresh [%s] failed: %s", region, redact_secrets(e))
             return False

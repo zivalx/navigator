@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, Query
+from connectors import SourceError
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from typing import List, Optional
 
@@ -54,7 +55,12 @@ async def get_news(
 async def sync_news(db: Session = Depends(get_db)):
     """Manually trigger news sync from external sources."""
     news_service = NewsService(db)
-    count = await news_service.sync_news()
+    try:
+        count = await news_service.sync_news()
+    except SourceError:
+        raise HTTPException(status_code=502, detail="news source unavailable")
+    finally:
+        await news_service.close()
     if count:
         # Invalidate all cached news lists by bumping the generation counter.
         gen = await _cache_gen()

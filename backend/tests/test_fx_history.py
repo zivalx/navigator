@@ -2,6 +2,7 @@ import logging
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
+import connectors
 import pytest
 from sqlalchemy.exc import IntegrityError
 
@@ -32,19 +33,12 @@ def test_fx_daily_rate_unique_per_currency_and_date(db_session):
     db_session.rollback()
 
 
-class _Resp:
-    def __init__(self, body):
-        self._body = body
-
-    def raise_for_status(self):
-        pass
-
-    def json(self):
-        return self._body
+YAHOO_HOST = "query1.finance.yahoo.com"
+CHART_PATH = "/v8/finance/chart/ILS=X"
 
 
 @pytest.mark.asyncio
-async def test_get_fx_history_parses_closes():
+async def test_get_fx_history_parses_closes(web):
     body = {
         "chart": {
             "result": [
@@ -55,25 +49,25 @@ async def test_get_fx_history_parses_closes():
             ]
         }
     }
-    calls = []
-
-    async def fake_get(url, params=None, headers=None):
-        calls.append((url, params))
-        return _Resp(body)
+    web.route(YAHOO_HOST, CHART_PATH, json=body)
 
     provider = YahooFinanceProvider()
-    provider.client.get = fake_get
 
     result = await provider.get_fx_history("ILS", date(2026, 11, 19), date(2026, 11, 21))
 
     assert result == [(date(2026, 11, 19), 3.27), (date(2026, 11, 21), 3.33)]
-    url, params = calls[0]
-    assert url == YahooFinanceProvider.QUERY_URL.format(symbol="ILS=X")
-    assert params == {"interval": "1d", "period1": 1795046400, "period2": 1795305600}
+    [request] = web.calls
+    assert (request.url.host, request.url.path) == (YAHOO_HOST, CHART_PATH)
+    # The connector asks for a day either side of start..end and drops the
+    # bars outside it: period1 is 2026-11-18, period2 2026-11-22 (UTC midnight).
+    assert dict(request.url.params) == {
+        "interval": "1d", "period1": "1794960000", "period2": "1795305600",
+        "events": "div,splits",
+    }
 
 
 @pytest.mark.asyncio
-async def test_get_fx_history_dates_bar_in_exchange_timezone():
+async def test_get_fx_history_dates_bar_in_exchange_timezone(web):
     # Summer London midnight bar = 23:00 UTC the previous day.
     body = {
         "chart": {
@@ -87,23 +81,19 @@ async def test_get_fx_history_dates_bar_in_exchange_timezone():
         }
     }
 
-    async def fake_get(url, params=None, headers=None):
-        return _Resp(body)
+    web.route(YAHOO_HOST, CHART_PATH, json=body)
 
     provider = YahooFinanceProvider()
-    provider.client.get = fake_get
     result = await provider.get_fx_history("ILS", date(2026, 6, 30), date(2026, 7, 1))
     assert result == [(date(2026, 7, 1), 3.5)]
 
 
 @pytest.mark.asyncio
-async def test_get_fx_history_empty_raises():
-    async def fake_get(url, params=None, headers=None):
-        return _Resp({"chart": {"result": None}})
+async def test_get_fx_history_empty_raises(web):
+    web.route(YAHOO_HOST, CHART_PATH, json={"chart": {"result": None}})
 
     provider = YahooFinanceProvider()
-    provider.client.get = fake_get
-    with pytest.raises(ValueError):
+    with pytest.raises(connectors.NotFound):
         await provider.get_fx_history("ILS", date(2026, 11, 19), date(2026, 11, 21))
 
 
@@ -202,7 +192,7 @@ async def test_convert_at_multiplies(db_session):
 
 
 @pytest.mark.asyncio
-async def test_get_fx_history_skips_nonpositive_and_null_chart():
+async def test_get_fx_history_skips_nonpositive_and_null_chart(web):
     body = {
         "chart": {
             "result": [
@@ -214,19 +204,14 @@ async def test_get_fx_history_skips_nonpositive_and_null_chart():
         }
     }
 
-    async def fake_get(url, params=None, headers=None):
-        return _Resp(body)
+    web.route(YAHOO_HOST, CHART_PATH, json=body)
 
     provider = YahooFinanceProvider()
-    provider.client.get = fake_get
     result = await provider.get_fx_history("ILS", date(2026, 11, 19), date(2026, 11, 21))
     assert result == [(date(2026, 11, 21), 3.33)]
 
-    async def null_chart(url, params=None, headers=None):
-        return _Resp({"chart": None})
-
-    provider.client.get = null_chart
-    with pytest.raises(ValueError):
+    web.route(YAHOO_HOST, CHART_PATH, json={"chart": None})
+    with pytest.raises(connectors.BadData):
         await provider.get_fx_history("ILS", date(2026, 11, 19), date(2026, 11, 21))
 
 

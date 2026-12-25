@@ -2,6 +2,7 @@
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import connectors
 import pytest
 from sqlalchemy.orm import sessionmaker
 
@@ -9,6 +10,8 @@ from app.models.asset import Currency
 from app.models.holding import HoldingLot
 from app.models.job_heartbeat import JobHeartbeat
 from app.models.price import PriceSnapshot
+from app.providers import sp500
+from app.providers.yahoo import YahooFinanceProvider
 from app.services import breadth as breadth_service
 from app.services.market_data import MarketDataService
 from app.tasks import heartbeat as heartbeat_module
@@ -185,6 +188,10 @@ async def test_eod_snapshot_raises_when_portfolio_row_fails(eval_db, monkeypatch
     async def failing_portfolio(self, day):
         raise RuntimeError("fx missing")
 
+    async def no_fx_refresh(db):
+        return None
+
+    monkeypatch.setattr(scheduler_module, "refresh_fx_history", no_fx_refresh)
     monkeypatch.setattr(MarketDataService, "get_quote", get_quote)
     monkeypatch.setattr(scheduler_module.PortfolioService, "compute_daily_snapshot", failing_portfolio)
     with pytest.raises(RuntimeError, match="daily portfolio row failed"):
@@ -193,14 +200,15 @@ async def test_eod_snapshot_raises_when_portfolio_row_fails(eval_db, monkeypatch
 
 @pytest.mark.asyncio
 async def test_breadth_raises_when_no_data(monkeypatch):
-    import pandas as pd
-
     async def constituents():
         return ["AAA", "BBB"]
 
-    monkeypatch.setattr(breadth_service, "fetch_sp500_constituents", constituents)
-    monkeypatch.setattr(breadth_service, "_download_chunk_closes", lambda syms: pd.DataFrame())
-    with pytest.raises(RuntimeError, match="no price data"):
+    async def no_data(self, symbols):
+        raise connectors.SourceDown("yahoo: no price data for any symbol", source="yahoo")
+
+    monkeypatch.setattr(sp500, "constituent_symbols", constituents)
+    monkeypatch.setattr(YahooFinanceProvider, "download_closes", no_data)
+    with pytest.raises(connectors.SourceDown, match="no price data"):
         await breadth_service.compute_and_store_breadth()
 
 
@@ -209,7 +217,7 @@ async def test_breadth_raises_when_no_constituents(monkeypatch):
     async def constituents():
         return []
 
-    monkeypatch.setattr(breadth_service, "fetch_sp500_constituents", constituents)
+    monkeypatch.setattr(sp500, "constituent_symbols", constituents)
     with pytest.raises(RuntimeError, match="no constituents"):
         await breadth_service.compute_and_store_breadth()
 
@@ -234,7 +242,7 @@ async def test_registered_jobs_do_not_run_when_not_leader(hb_db, monkeypatch):
         raise AssertionError("job body ran on a non-leader")
 
     monkeypatch.setattr(scheduler_module, "SessionLocal", boom)
-    monkeypatch.setattr(breadth_service, "fetch_sp500_constituents", boom)
+    monkeypatch.setattr(sp500, "constituent_symbols", boom)
     for j in sched.get_jobs():
         await j.func()
     assert hb_db.query(JobHeartbeat).count() == 0

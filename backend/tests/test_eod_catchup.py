@@ -1,7 +1,9 @@
 """eod_catchup: fills missed EOD days from Yahoo daily bars, never overwrites."""
+import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
+import connectors
 import httpx
 import pytest
 from sqlalchemy.orm import sessionmaker
@@ -10,6 +12,7 @@ from app.models.asset import Asset, AssetType, Currency, MarketRegion
 from app.models.holding import HoldingLot
 from app.models.portfolio_snapshot import PortfolioSnapshot
 from app.models.price import PriceSnapshot
+from app.providers.yahoo import YahooFinanceProvider
 from app.services import breadth as breadth_service
 from app.services.portfolio import PortfolioService
 from app.tasks import heartbeat as heartbeat_module
@@ -41,20 +44,11 @@ def _us_bars(days, close=100.0):
 
 
 @pytest.fixture()
-def env(db_session, monkeypatch):
-    """Patches the clock, the DB session and the Yahoo transport. Returns a
-    setter for the handler plus the list of requests seen."""
-    state = {"handler": lambda r: httpx.Response(200, json=_body(NY_META, [])), "requests": []}
-    real_client = httpx.AsyncClient
-
-    def handler(request):
-        state["requests"].append(request)
-        return state["handler"](request)
-
-    monkeypatch.setattr(
-        scheduler_module.httpx, "AsyncClient",
-        lambda **kw: real_client(transport=httpx.MockTransport(handler)),
-    )
+def env(db_session, monkeypatch, web):
+    """Patches the clock and the DB session, and fakes Yahoo's chart endpoint.
+    Returns a setter for the handler plus the list of requests seen."""
+    state = {"handler": lambda r: httpx.Response(200, json=_body(NY_META, [])), "requests": web.calls}
+    web.route("query1.finance.yahoo.com", "/v8/finance/chart/*", handler=lambda r: state["handler"](r))
     monkeypatch.setattr(scheduler_module, "SessionLocal", sessionmaker(bind=db_session.get_bind()))
     monkeypatch.setattr(scheduler_module, "_utcnow", lambda: state.get("now", FRI_AFTER_CLOSE))
     return state
@@ -110,9 +104,10 @@ async def test_catchup_requests_period_window(db_session, env):
     params = dict(env["requests"][0].url.params)
     assert "range" not in params and params["interval"] == "1d"
     # TUE - 5 days is later than today - 30 days: the 30-day reach wins, midnight UTC
-    expected = datetime(2026, 10, 21, tzinfo=timezone.utc)
+    # (the connector asks one day earlier and ends at the wall clock)
+    expected = datetime(2026, 10, 20, tzinfo=timezone.utc)
     assert int(params["period1"]) == int(expected.timestamp())
-    assert int(params["period2"]) == int(FRI_AFTER_CLOSE.timestamp())
+    assert abs(int(params["period2"]) - time.time()) < 60
 
 
 @pytest.mark.asyncio
@@ -153,7 +148,7 @@ async def test_catchup_crypto_and_other_rules(db_session, env):
     db_session.commit()
     env["now"] = datetime(2026, 11, 20, 10, 0, tzinfo=timezone.utc)
     utc_meta = {"currency": "USD", "exchangeTimezoneName": "UTC"}
-    bars = [(_utc(WED, 0, 0), 1.0), (_utc(THU, 0, 0), 2.0), (_utc(FRI, 0, 0), 3.0)]
+    bars = [(_utc(WED), 1.0), (_utc(THU), 2.0), (_utc(FRI), 3.0)]  # 14:30 UTC
     env["handler"] = lambda r: httpx.Response(200, json=_body(utc_meta, bars))
     await eod_catchup()
     assert any(r.url.path.endswith("/BTC-USD") for r in env["requests"])
@@ -163,7 +158,47 @@ async def test_catchup_crypto_and_other_rules(db_session, env):
     assert (ts.hour, ts.minute, ts.second) == (23, 59, 59)
     other = _rows(db_session, fund)
     assert [r.trade_date for r in other] == [WED, THU]  # today always skipped
-    assert other[0].timestamp.replace(tzinfo=None) == bars[0][0].replace(tzinfo=None)
+    # the connector gives dates, not raw bar times: noon UTC on the trade date
+    assert other[0].timestamp.replace(tzinfo=None) == datetime(2026, 11, 18, 12, 0)
+
+
+@pytest.mark.asyncio
+async def test_catchup_other_row_time_is_noon_utc_on_trade_date(db_session, env):
+    asset = _hold(db_session, symbol="FND", market_region=MarketRegion.EU)
+    meta = {"currency": "EUR", "exchangeTimezoneName": "Europe/Berlin"}
+    env["handler"] = lambda r: httpx.Response(200, json=_body(meta, [(_utc(WED, 8, 0), 1.0)]))
+    await eod_catchup()
+    [row] = _rows(db_session, asset)
+    assert row.trade_date == WED
+    assert row.timestamp.replace(tzinfo=None) == datetime(2026, 11, 18, 12, 0)
+
+
+@pytest.mark.asyncio
+async def test_catchup_east_of_utc_row_date_matches_trade_date(db_session, env):
+    """A later day's bar must not be stamped into an earlier UTC day, where the
+    portfolio valuation would prefer it over that day's own close."""
+    asset = _hold(db_session, symbol="FND", market_region=MarketRegion.ASIA)
+    meta = {"currency": "USD", "exchangeTimezoneName": "Asia/Tokyo"}
+    bars = [(_utc(WED, 0, 0), 10.0), (_utc(THU, 0, 0), 20.0)]
+    env["handler"] = lambda r: httpx.Response(200, json=_body(meta, bars))
+    await eod_catchup()
+    rows = _rows(db_session, asset)
+    assert [r.trade_date for r in rows] == [WED, THU]
+    assert all(r.timestamp.date() == r.trade_date for r in rows)
+    await PortfolioService(db_session, base_currency=Currency.USD).compute_daily_snapshot(WED)
+    assert db_session.query(PortfolioSnapshot).filter_by(date=WED).one().nav == 10.0
+
+
+@pytest.mark.asyncio
+async def test_catchup_other_row_time_never_passes_now(db_session, env):
+    asset = _hold(db_session, symbol="FND", market_region=MarketRegion.ASIA)
+    env["now"] = datetime(2026, 11, 19, 11, 0, tzinfo=timezone.utc)  # already Fri 20th there
+    meta = {"currency": "USD", "exchangeTimezoneName": "Pacific/Kiritimati"}  # UTC+14
+    env["handler"] = lambda r: httpx.Response(200, json=_body(meta, [(_utc(WED, 22, 0), 1.0)]))
+    await eod_catchup()
+    [row] = _rows(db_session, asset)
+    assert row.trade_date == THU
+    assert row.timestamp.replace(tzinfo=None) == datetime(2026, 11, 19, 11, 0)
 
 
 @pytest.mark.asyncio
@@ -247,6 +282,44 @@ async def test_catchup_closes_normalized(db_session, env):
     rows = _rows(db_session, asset)
     assert [r.price for r in rows] == pytest.approx([64.0, 65.12])
     assert all(r.currency == Currency.ILS for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_catchup_agorot_bars_stored_in_ils(db_session, env):
+    asset = _hold(db_session, symbol="LUMI.TA", currency=Currency.ILS,
+                  exchange="TLV", market_region=MarketRegion.IL)
+    meta = {"currency": "ILA", "exchangeTimezoneName": "Asia/Jerusalem"}
+    env["handler"] = lambda r: httpx.Response(200, json=_body(meta, [(_utc(THU, 7, 0), 5231)]))
+    await eod_catchup()
+    [row] = _rows(db_session, asset)
+    assert row.price == pytest.approx(52.31) and row.currency == Currency.ILS
+
+
+@pytest.mark.asyncio
+async def test_catchup_ignores_bars_before_the_window(db_session, env):
+    """The connector asks from one day before `start`; that bar is not offered."""
+    asset = _hold(db_session)
+    first = (FRI_AFTER_CLOSE - timedelta(days=183)).date()  # Thu 21 May 2026
+    before = first - timedelta(days=1)
+    env["handler"] = lambda r: httpx.Response(200, json=_body(NY_META, _us_bars([before, first])))
+    await eod_catchup()
+    assert [r.trade_date for r in _rows(db_session, asset)] == [first]
+
+
+@pytest.mark.asyncio
+async def test_catchup_cooling_down_counts_as_failure(db_session, env):
+    asset = _hold(db_session)
+    connectors.configure(policy=connectors.BreakerPolicy(failure_threshold=1))
+    env["handler"] = lambda r: httpx.Response(503)
+    provider = YahooFinanceProvider()
+    with pytest.raises(connectors.SourceError):
+        await provider.get_daily_bars("TRIP", MON)  # opens the yahoo breaker
+    await provider.close()
+    env["handler"] = lambda r: httpx.Response(200, json=_body(NY_META, _us_bars([THU])))
+    with pytest.raises(RuntimeError, match=r"EOD catch-up: 1 asset\(s\) failed"):
+        await eod_catchup()
+    assert _rows(db_session, asset) == []
+    assert not any(r.url.path.endswith("/AAA") for r in env["requests"])
 
 
 def test_catchup_start_rules():
@@ -426,6 +499,11 @@ def _period1(env, index=0):
     return datetime.fromtimestamp(int(dict(env["requests"][index].url.params)["period1"]), tz=timezone.utc)
 
 
+def _requested_from(start):
+    """period1 the connector sends for a window starting on `start`'s date."""
+    return datetime(start.year, start.month, start.day, tzinfo=timezone.utc) - timedelta(days=1)
+
+
 @pytest.mark.asyncio
 async def test_catchup_new_holding_gets_183_day_window(db_session, env):
     """An asset whose only row is today's (written by the 16:30 snapshot) must
@@ -433,7 +511,7 @@ async def test_catchup_new_holding_gets_183_day_window(db_session, env):
     asset = _hold(db_session)
     _eod_row(db_session, asset, FRI)
     await eod_catchup()
-    assert _period1(env) == FRI_AFTER_CLOSE - timedelta(days=183)
+    assert _period1(env) == _requested_from(FRI_AFTER_CLOSE - timedelta(days=183))
 
 
 @pytest.mark.asyncio
@@ -442,7 +520,7 @@ async def test_catchup_twelve_day_outage_reaches_thirty_days_back(db_session, en
     _eod_row(db_session, asset, date(2026, 1, 5))
     _eod_row(db_session, asset, date(2026, 11, 6))  # last row 14 days ago
     await eod_catchup()
-    assert _period1(env) == datetime(2026, 10, 21, tzinfo=timezone.utc)
+    assert _period1(env) == _requested_from(datetime(2026, 10, 21, tzinfo=timezone.utc))
 
 
 @pytest.mark.asyncio

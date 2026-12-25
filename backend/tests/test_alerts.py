@@ -10,7 +10,7 @@ Covers docs/superpowers/specs/2026-07-23-price-alerts-design.md:
 """
 from datetime import datetime, timedelta, timezone
 
-import httpx
+import connectors
 import pytest
 
 from app.models.alert import AlertRule, PriceAlert
@@ -199,7 +199,7 @@ def test_create_alert_by_new_symbol_when_yahoo_unavailable_503s_without_asset(
     client, db_session, monkeypatch
 ):
     async def boom(self, symbol):
-        raise httpx.ConnectError("down")
+        raise connectors.SourceDown("yahoo: down", source="yahoo")
 
     monkeypatch.setattr(YahooFinanceProvider, "get_chart_meta", boom)
 

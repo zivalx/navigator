@@ -2,12 +2,15 @@ import logging
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
+from connectors import BadData
+
 from ..cache import cache
 from ..config import settings
 from ..providers.alternative_me import AlternativeMeFearGreedProvider
 from ..providers.cnn import CNNFearGreedProvider
 from ..providers.yahoo import YahooFinanceProvider
 from . import breadth
+from .waits import bounded
 
 logger = logging.getLogger(__name__)
 
@@ -42,9 +45,9 @@ REGISTRY: List[Dict] = [
     {"key": "ta125", "label": "TA-125", "category": "index",
      "source": "yahoo", "kind": "yahoo", "symbol": "^TA125.TA", "unit": "points"},
     {"key": "us10y", "label": "US 10Y Yield", "category": "rates",
-     "source": "yahoo", "kind": "yahoo", "symbol": "^TNX", "unit": "%", "scale": 0.1},
+     "source": "yahoo", "kind": "yahoo", "symbol": "^TNX", "unit": "%"},
     {"key": "us30y", "label": "US 30Y Yield", "category": "rates",
-     "source": "yahoo", "kind": "yahoo", "symbol": "^TYX", "unit": "%", "scale": 0.1},
+     "source": "yahoo", "kind": "yahoo", "symbol": "^TYX", "unit": "%"},
     {"key": "s5fi", "label": "S&P 500 % Above 50-Day MA", "category": "breadth",
      "source": "computed", "kind": "breadth", "breadth_key": "s5fi", "unit": "%"},
     {"key": "s5th", "label": "S&P 500 % Above 200-Day MA", "category": "breadth",
@@ -113,7 +116,7 @@ class IndicatorsService:
         try:
             if entry["kind"] == "cnn":
                 data = await self._fetch_sentiment_cached(
-                    f"indicators:{entry['key']}", self.cnn.get_fear_greed
+                    f"indicators:{entry['key']}", self.cnn.get_fear_greed, entry["source"]
                 )
                 result["value"] = data.get("value")
                 result["rating"] = data.get("rating")
@@ -121,7 +124,7 @@ class IndicatorsService:
 
             elif entry["kind"] == "alt_me":
                 data = await self._fetch_sentiment_cached(
-                    f"indicators:{entry['key']}", self.alt_me.get_fear_greed
+                    f"indicators:{entry['key']}", self.alt_me.get_fear_greed, entry["source"]
                 )
                 result["value"] = data.get("value")
                 result["rating"] = data.get("rating")
@@ -136,34 +139,43 @@ class IndicatorsService:
         except Exception as e:
             logger.warning("Indicator %s failed: %s", entry["key"], e)
             result["value"] = None
-            result["error"] = str(e)
+            # A timeout has no message of its own.
+            result["error"] = str(e) or type(e).__name__
 
         return result
 
-    async def _fetch_sentiment_cached(self, cache_key: str, fetch_fn) -> Dict:
-        """Redis-cache sentiment provider fetches (indicators_cache_ttl, default 900s)."""
+    async def _fetch_sentiment_cached(self, cache_key: str, fetch_fn, source: str) -> Dict:
+        """Redis-cache sentiment provider fetches (indicators_cache_ttl, default 900s).
+
+        A reading without a value is a failure (`connectors.BadData`), never cached.
+        The fetch waits `provider_wait_seconds` at most (a timeout is the
+        indicator's error).
+        """
         cached = await cache.get(cache_key)
-        if cached is not None:
+        if cached is not None and cached.get("value") is not None:
             return cached
-        data = await fetch_fn()
+        data = await bounded(fetch_fn())
+        if data.get("value") is None:
+            raise BadData(f"{source}: no value", source=source)
         await cache.set(cache_key, data, ttl=settings.indicators_cache_ttl)
         return data
 
     async def _get_yahoo(self, entry: Dict) -> Dict:
-        """Yahoo-backed indicators ride the existing quote cache (60s)."""
+        """Yahoo-backed indicators: one quote each.
+
+        Yields (`^TNX`, `^TYX`) arrive already scaled by the connector.
+        """
         quote = await self.yahoo.get_quote(entry["symbol"])
-        scale = entry.get("scale", 1)
 
         price = quote.get("price")
         change = quote.get("change")
 
-        value = round(price * scale, 4) if price is not None else None
-        change = round(change * scale, 4) if change is not None else None
+        value = round(price, 4) if price is not None else None
+        change = round(change, 4) if change is not None else None
 
         return {
             "value": value,
             "change": change,
-            # change_pct is scale-invariant (ratio of change to previous close)
             "change_pct": quote.get("changePercent"),
         }
 

@@ -1,73 +1,44 @@
-from typing import Dict, List, Optional
-import httpx
+"""alternative.me Crypto Fear & Greed Index, as an adapter over
+`connectors.fear_greed`.
 
+The connector owns the request (pacing, retries, breaker) and
+the parsing; connector errors (`connectors.SourceError` subclasses) propagate.
+"""
+from typing import Dict, Optional
 
-def normalize_rating(classification: Optional[str]) -> Optional[str]:
-    """Map alternative.me's `value_classification` strings to our rating enum:
-    extreme_fear | fear | neutral | greed | extreme_greed.
-    """
-    if not classification:
-        return None
-    return classification.strip().lower().replace(" ", "_")
+from connectors.fear_greed import AlternativeMeClient, AlternativeMeConfig
 
 
 class AlternativeMeFearGreedProvider:
     """alternative.me Crypto Fear & Greed Index provider. No API key required."""
 
-    URL = "https://api.alternative.me/fng/"
+    def __init__(self, client: Optional[AlternativeMeClient] = None):
+        self._client = client
+        self._owns_client = client is None
 
-    def __init__(self):
-        self.client = httpx.AsyncClient(timeout=10.0)
+    @property
+    def client(self) -> AlternativeMeClient:
+        """The connector client; the default one is built on first use."""
+        if self._client is None:
+            self._client = AlternativeMeClient(AlternativeMeConfig(timeout=10))
+        return self._client
 
     async def close(self):
-        await self.client.aclose()
-
-    @staticmethod
-    def parse(data: Dict) -> Dict:
-        """Parse the raw alternative.me JSON payload into a normalized dict.
-
-        Expects `data` (a list, most-recent first) with today's entry at
-        index 0 and yesterday's at index 1.
-        """
-        entries: List[Dict] = data.get("data") or []
-
-        if not entries:
-            return {"value": None, "rating": None, "change": None}
-
-        today = entries[0]
-        value = today.get("value")
-        try:
-            value = float(value) if value is not None else None
-        except (TypeError, ValueError):
-            value = None
-
-        rating = normalize_rating(today.get("value_classification"))
-
-        change = None
-        if len(entries) >= 2 and value is not None:
-            yesterday_raw = entries[1].get("value")
-            try:
-                yesterday_value = float(yesterday_raw) if yesterday_raw is not None else None
-            except (TypeError, ValueError):
-                yesterday_value = None
-            if yesterday_value is not None:
-                change = round(value - yesterday_value, 2)
-
-        return {
-            "value": value,
-            "rating": rating,
-            "change": change,
-        }
-
-    async def get_fear_greed(self) -> Dict:
-        """Fetch and parse today's + yesterday's Crypto Fear & Greed index."""
-        response = await self.client.get(self.URL, params={"limit": 2})
-        response.raise_for_status()
-        data = response.json()
-        return self.parse(data)
+        """Close the connector client if this provider built it."""
+        if self._owns_client and self._client is not None:
+            await self._client.aclose()
 
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
+    async def __aexit__(self, *exc_info):
         await self.close()
+
+    async def get_fear_greed(self) -> Dict:
+        """The current index: value, rating and change since yesterday."""
+        reading = await self.client.get_index()
+        return {
+            "value": round(reading.value, 2),
+            "rating": reading.rating,
+            "change": None if reading.change is None else round(reading.change, 2),
+        }

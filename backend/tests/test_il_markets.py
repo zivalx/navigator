@@ -101,7 +101,9 @@ async def test_yahoo_il_movers_split_and_named(monkeypatch):
 
     async def quotes(self, symbols):
         seen.extend(symbols)
+        # The rest of the list is flat: a scan needs most names to have quoted.
         return {
+            **{s: _quote(s, 0.0) for s in symbols},
             "LUMI.TA": _quote("LUMI.TA", 2.5, price=71.67),
             "TEVA.TA": _quote("TEVA.TA", -1.2, price=132.1),
             "NICE.TA": _quote("NICE.TA", 0.0),
@@ -200,19 +202,8 @@ def test_tel_aviv_indicators_registered():
         assert REGISTRY_BY_KEY[key]["unit"] == "points"
 
 
-class _Resp:
-    def __init__(self, payload):
-        self._payload = payload
-
-    def raise_for_status(self):
-        pass
-
-    def json(self):
-        return self._payload
-
-
 @pytest.mark.asyncio
-async def test_search_returns_readable_exchange_name(monkeypatch):
+async def test_search_returns_readable_exchange_name(web):
     payload = {"quotes": [
         {"symbol": "TEVA", "quoteType": "EQUITY", "exchange": "NYQ", "exchDisp": "NYSE",
          "shortname": "Teva Pharmaceutical Industries"},
@@ -220,12 +211,9 @@ async def test_search_returns_readable_exchange_name(monkeypatch):
          "shortname": "TEVA PHARMA IND"},
         {"symbol": "TA35.TA", "quoteType": "INDEX", "exchange": "TLV", "shortname": "TA-35"},
     ]}
+    web.route("query2.finance.yahoo.com", "/v1/finance/search", json=payload)
     provider = YahooFinanceProvider()
 
-    async def get(url, params=None, headers=None):
-        return _Resp(payload)
-
-    monkeypatch.setattr(provider.client, "get", get)
     try:
         results = await provider.search("TEVA")
     finally:
