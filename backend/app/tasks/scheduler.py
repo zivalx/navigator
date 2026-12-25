@@ -4,6 +4,7 @@ from datetime import date, datetime, time as dt_time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import connectors
+from connectors.yahoo import YIELD_SCALES
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
@@ -18,6 +19,8 @@ from ..models.maintenance import (
     ALERTS_CONVERTED_MARKER,
     CUTOVER_MARKER,
     FX_REBUILD_MARKER,
+    YIELD_ALERTS_CONVERTED_MARKER,
+    YIELD_CUTOVER_MARKER,
     get_marker,
     set_marker,
 )
@@ -610,6 +613,22 @@ async def eod_catchup() -> None:
         db.close()
 
 
+def _pause_window(db, cutover_marker: str, converted_marker: str) -> datetime | None:
+    """The cutover time while its pause holds (cutover set, conversion not), else None."""
+    cutover = get_marker(db, cutover_marker)
+    if cutover is None or get_marker(db, converted_marker) is not None:
+        return None
+    return cutover.replace(tzinfo=timezone.utc) if cutover.tzinfo is None else cutover
+
+
+def _created_before(alert: PriceAlert, cutover: datetime) -> bool:
+    created = alert.created_at
+    if created is not None and created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    # NULL created_at counts as pre-cutover (same as the conversion scripts).
+    return created is None or created < cutover
+
+
 async def evaluate_price_alerts() -> None:
     """Evaluate all active price alerts against the latest quotes.
 
@@ -632,13 +651,11 @@ async def evaluate_price_alerts() -> None:
         # BEFORE the alerts are loaded: if the audit commits its conversion
         # while this run awaits quotes, the rows loaded here are still in the
         # old unit, so the pause must hold for the whole run.
-        cutover = get_marker(db, CUTOVER_MARKER)
-        pause_active = (
-            cutover is not None
-            and get_marker(db, ALERTS_CONVERTED_MARKER) is None
-        )
-        if pause_active and cutover.tzinfo is None:
-            cutover = cutover.replace(tzinfo=timezone.utc)
+        cutover = _pause_window(db, CUTOVER_MARKER, ALERTS_CONVERTED_MARKER)
+        # Same for ^TNX/^TYX: quotes are now in percent (x0.1), thresholds
+        # set before the yield cutover are still x10 until
+        # scripts.convert_yield_alerts --apply.
+        yield_cutover = _pause_window(db, YIELD_CUTOVER_MARKER, YIELD_ALERTS_CONVERTED_MARKER)
 
         alerts = (
             db.query(PriceAlert)
@@ -663,6 +680,7 @@ async def evaluate_price_alerts() -> None:
             raise
 
         paused_symbols: set[str] = set()
+        paused_yield_symbols: set[str] = set()
         now = _utcnow()
         # symbol -> is_alertable reason: the unit of the batch failure rule.
         reasons: dict[str, str] = {}
@@ -682,14 +700,15 @@ async def evaluate_price_alerts() -> None:
             if not alertable:
                 continue
 
-            if pause_active and quote.get("unitFactor", 1.0) != 1.0:
-                created = alert.created_at
-                if created is not None and created.tzinfo is None:
-                    created = created.replace(tzinfo=timezone.utc)
-                # NULL created_at counts as pre-cutover (same as the audit).
-                if created is None or created < cutover:
-                    paused_symbols.add(alert.asset.symbol)
-                    continue
+            if (cutover is not None and quote.get("unitFactor", 1.0) != 1.0
+                    and _created_before(alert, cutover)):
+                paused_symbols.add(symbol)
+                continue
+            if (yield_cutover is not None
+                    and symbol.upper() in YIELD_SCALES
+                    and _created_before(alert, yield_cutover)):
+                paused_yield_symbols.add(symbol)
+                continue
 
             price = quote["price"]
 
@@ -717,6 +736,11 @@ async def evaluate_price_alerts() -> None:
             logger.warning(
                 "paused pre-cutover alerts until audit --apply: %s",
                 sorted(paused_symbols),
+            )
+        if paused_yield_symbols:
+            logger.warning(
+                "paused pre-cutover yield alerts until convert_yield_alerts --apply: %s",
+                sorted(paused_yield_symbols),
             )
         # Neutral outcomes (a holiday's previous-session quote, a fund) are
         # expected: INFO, not part of the warning count.

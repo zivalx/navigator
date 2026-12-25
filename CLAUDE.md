@@ -19,7 +19,7 @@ backend/app/
   models/ schemas/  # SQLAlchemy models, Pydantic schemas
   config.py    # Settings (env-driven), database.py, cache.py, main.py
 backend/alembic/versions/   # schema revisions (Alembic owns the Postgres schema)
-backend/scripts/   # one-off ops scripts (audit_asset_currencies.py)
+backend/scripts/   # one-off ops scripts (audit_asset_currencies.py, convert_yield_alerts.py, link_companies.py)
 backend/seed.py, seed_watchlists.py   # sample data
 frontend/src/
   pages/       # Dashboard (Index.tsx), Portfolio, Watchlist, Markets, Heatmap, Settings
@@ -190,7 +190,7 @@ for defaults.
   computed by the `breadth_snapshot` job into Redis. A failing indicator returns
   `value: null` plus `error`, never a 500.
 - **Migrations**: new revisions go in `backend/alembic/versions/` with readable ids
-  (`0006`, ...; `0005` adds `source_status`). `python -m app.migrate` runs under advisory lock `7400417`: empty schema ->
+  (`0007`, ...; `0005` adds `source_status`, `0006` writes the `yield_scale_cutover` marker). `python -m app.migrate` runs under advisory lock `7400417`: empty schema ->
   `upgrade head`; legacy schema (tables but no `alembic_version`, i.e. old local DBs) ->
   converge, verify, stamp `0001`, upgrade; it refuses and stamps nothing if verification
   fails. The legacy-adopt path is for local/dev DBs only (production starts fresh at head).
@@ -232,8 +232,13 @@ No frontend test setup was found.
   marker records the one-time rebuild of the stored series.
 - **Yahoo yield tickers are in percent**: `connectors.yahoo` scales `^TNX` (US 10Y) and
   `^TYX` (US 30Y) by 0.1, so quotes are in percent everywhere, including watchlists and
-  alerts. A price alert on `^TNX` set in the old ×10 units needs editing, and EOD rows
-  stored for these symbols before the change stay ×10.
+  alerts. Revision `0006` writes the `yield_scale_cutover` marker; price alerts on these
+  symbols created before it are paused until the conversion writes
+  `yield_alerts_converted`. Deploy order: deploy (0006 runs, yield alerts pause) ->
+  `docker compose exec api python -m scripts.convert_yield_alerts` (dry run, symbols and
+  counts only) -> `--apply` (alert and watch-target prices x0.1 once; a second run is a
+  no-op; exits 1 without the cutover marker). It never touches lots or price snapshots:
+  EOD rows stored for these symbols before the change stay ×10.
 - **Yahoo minor units are normalized to major units** (ILA agorot, GBp/GBX pence, ZAc)
   by the connector at every Yahoo entry point (breadth's bulk closes are unscaled, which
   does not matter for a price-vs-average comparison). Quotes carry `unitFactor`; the quote cache key is `quote:v2:{SYMBOL}` (v2 so

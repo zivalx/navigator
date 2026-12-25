@@ -8,6 +8,9 @@ from ..database import Base
 CUTOVER_MARKER = "minor_units_cutover"
 ALERTS_CONVERTED_MARKER = "minor_unit_alerts_converted"
 FX_REBUILD_MARKER = "fx_history_rebuild"
+# ^TNX/^TYX quotes moved from x10 units to percent (connectors.yahoo.YIELD_SCALES).
+YIELD_CUTOVER_MARKER = "yield_scale_cutover"
+YIELD_ALERTS_CONVERTED_MARKER = "yield_alerts_converted"
 
 
 class MaintenanceRun(Base):
