@@ -58,6 +58,25 @@ async def test_us_scan_below_fraction_keeps_stale(db_session, fake_cache, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("quoted, writes", [(14, False), (15, True)])
+async def test_us_scan_75_percent_boundary(db_session, fake_cache, monkeypatch, quoted, writes):
+    """20 tickers: 14 quoted (70%, one short of 75%) writes nothing; 15 (exactly 75%) writes."""
+    tickers = [f"T{i:02d}" for i in range(20)]
+    monkeypatch.setattr(YahooFinanceProvider, "MOVER_TICKERS", tickers)
+    before = _seed(fake_cache, "movers", "", ":stale")
+    ok = set(tickers[:quoted])
+    _quotes(monkeypatch, lambda s: 1.0 if s in ok else None)
+
+    assert await MarketDataService(db_session).refresh_movers("US") is writes
+    if writes:
+        assert fake_cache.store != before
+        assert {q["symbol"] for q in fake_cache.store["movers:gainers"]} <= ok
+        assert fake_cache.store["movers:gainers:stale"] == fake_cache.store["movers:gainers"]
+    else:
+        assert fake_cache.store == before
+
+
+@pytest.mark.asyncio
 async def test_il_all_losers_is_valid(db_session, fake_cache, monkeypatch):
     _quotes(monkeypatch, lambda s: -1.0)
 

@@ -35,7 +35,7 @@ def _compile_array_as_json_for_sqlite(element, compiler, **kw):
 
 
 from app.database import Base  # noqa: E402
-from tests.fake_web import FakeWeb  # noqa: E402
+from tests.fake_web import FakeWeb, safe_url  # noqa: E402
 # Import all models so they're registered on Base.metadata before create_all.
 from app.models import asset, holding, price, watchlist, news, alert, portfolio_snapshot, maintenance, job_heartbeat, source_status  # noqa: E402,F401
 
@@ -72,8 +72,12 @@ class NetworkGuard:
     def __init__(self):
         self.blocked: list[str] = []
 
-    def block(self, target: str):
+    def record(self, target: str):
+        """`target` is scheme + host + path (never a query string)."""
         self.blocked.append(target)
+
+    def block(self, target: str):
+        self.record(target)
         raise RuntimeError(f"live network in tests: {target}")
 
 
@@ -88,10 +92,10 @@ def _source_guard_isolation(monkeypatch):
     guard = NetworkGuard()
 
     async def async_transport(self, request):
-        guard.block(str(request.url))
+        guard.block(safe_url(request.url))
 
     def sync_transport(self, request):
-        guard.block(str(request.url))
+        guard.block(safe_url(request.url))
 
     def download(*args, **kwargs):
         guard.block(f"yfinance.download {args or kwargs.get('tickers')}")
@@ -126,9 +130,10 @@ def network_guard(_source_guard_isolation):
 
 
 @pytest.fixture()
-def web(monkeypatch):
-    """Fake HTTP for every `httpx.AsyncClient`; see `FakeWeb.route`."""
-    fake = FakeWeb()
+def web(monkeypatch, _source_guard_isolation):
+    """Fake HTTP for every `httpx.AsyncClient`; see `FakeWeb.route`. An
+    unrouted request is recorded by the network guard as well as raised."""
+    fake = FakeWeb(on_unrouted=_source_guard_isolation.record)
 
     async def send(client, request, **kwargs):
         return fake.respond(request)

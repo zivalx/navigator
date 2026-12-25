@@ -11,10 +11,18 @@ import httpx
 Handler = Callable[[httpx.Request], httpx.Response]
 
 
+def safe_url(url: httpx.URL) -> str:
+    """Scheme, host and path only: a query string can carry an API key."""
+    return f"{url.scheme}://{url.host}{url.path}"
+
+
 class FakeWeb:
-    def __init__(self) -> None:
+    def __init__(self, on_unrouted: Callable[[str], None] | None = None) -> None:
+        """`on_unrouted` records an unrouted request (the conftest network
+        guard), so a swallowed error still fails the test."""
         self.calls: list[httpx.Request] = []
         self._routes: list[tuple[str, str, Handler]] = []
+        self._on_unrouted = on_unrouted
 
     def route(
         self,
@@ -45,4 +53,7 @@ class FakeWeb:
                 response = handler(request)
                 response.request = request
                 return response
-        raise RuntimeError(f"unrouted request: {host}{path}")
+        target = f"unrouted request: {safe_url(request.url)}"
+        if self._on_unrouted is not None:
+            self._on_unrouted(target)
+        raise RuntimeError(target)

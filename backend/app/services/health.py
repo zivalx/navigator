@@ -320,7 +320,9 @@ def load_source_statuses(db: Session, now: datetime) -> list[SourceStatus]:
 
 
 def _source_check(status: SourceStatus, now: datetime) -> Check:
-    """Ages and the failure class only: never `last_error`."""
+    """Ages and the failure class only: never `last_error`. Only a cool-down
+    fails the check: a `down` source (failures below the breaker threshold)
+    is still being called, so it stays ok with a detail that says down."""
     critical = status.source in settings.critical_sources_set
     state = status.state.value
     if state == "cooling_down":
@@ -334,7 +336,7 @@ def _source_check(status: SourceStatus, now: datetime) -> Check:
         detail = f"ok, last success {_age(now - status.last_success_at)} ago"
     else:
         detail = "ok, no success yet"
-    return Check(state == "ok", detail, critical)
+    return Check(state != "cooling_down", detail, critical)
 
 
 def deep_checks(

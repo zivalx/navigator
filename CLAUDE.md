@@ -185,8 +185,11 @@ for defaults.
   down (a critical check failed). Details are counts and ages only: no secrets, symbols or
   quantities. It also returns a top-level `sources` section (per stored source: state,
   last success time, last failure class and time, consecutive failures, cool-down end;
-  never `last_error`) and a `source_<name>` check for each, non-critical unless the name is
-  in `CRITICAL_SOURCES` (then a failing source makes the status `down`). Names: `yahoo`,
+  never `last_error`) and a `source_<name>` check for each. The check fails only while the
+  source is `cooling_down` (breaker open); a `down` source (failures below the breaker
+  threshold, still being called) stays ok, its detail saying `down, N failure(s), ...`.
+  Non-critical unless the name is in `CRITICAL_SOURCES` (then a cooling-down source makes
+  the status `down`). Names: `yahoo`,
   `coingecko`, `polygon`, `finnhub`, `alphavantage`, `cnn_fear_greed`, `alternative_me`,
   `exchangerate`, `marketaux`, `wikipedia`.
 - **Market indicators** are wired end to end: `GET /api/markets/indicators?keys=` ->
@@ -218,7 +221,8 @@ Tests never reach the network. To fake HTTP use the `web` fixture (`tests/fake_w
 `web.route(host, path, json=...)`, answered at `httpx.AsyncClient.send`. An autouse guard
 in `conftest.py` resets the connectors breaker/pacer registry, makes connector sleeps
 instant, blocks real transports and `yfinance.download`, and fails any test that tried the
-network, even if the code under test swallowed the error.
+network or made an unrouted `web` request, even if the code under test swallowed the
+error. It records scheme, host and path only (never a query string).
 
 Use a throwaway container with a free port and remove it afterwards:
 ```bash

@@ -27,7 +27,31 @@ async def test_live_network_is_blocked(network_guard):
         with pytest.raises(RuntimeError, match="live network in tests"):
             await client.get("https://example.com")
 
-    assert network_guard.blocked == ["https://example.com"]
+    assert network_guard.blocked == ["https://example.com/"]
+    network_guard.blocked.clear()
+
+
+@pytest.mark.asyncio
+async def test_blocked_call_records_no_query_string(network_guard):
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(RuntimeError) as err:
+            await client.get("https://example.com/v1/x?apikey=secret-token")
+
+    assert network_guard.blocked == ["https://example.com/v1/x"]
+    assert "secret-token" not in str(err.value)
+    network_guard.blocked.clear()
+
+
+@pytest.mark.asyncio
+async def test_unrouted_web_request_is_recorded_by_the_guard(web, network_guard):
+    """Code that swallows the RuntimeError still fails the test at teardown."""
+    async with httpx.AsyncClient() as client:
+        try:
+            await client.get("https://unrouted.example/path?token=secret-token")
+        except RuntimeError as e:
+            assert "secret-token" not in str(e)
+
+    assert network_guard.blocked == ["unrouted request: https://unrouted.example/path"]
     network_guard.blocked.clear()
 
 

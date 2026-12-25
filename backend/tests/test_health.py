@@ -540,8 +540,9 @@ def test_sources_section_lists_rows(client_deep, db_session):
         "cooldown_until": None,
     }
     assert body["checks"]["source_polygon"] == {"ok": True, "detail": "ok, last success 2m ago"}
+    # below the breaker threshold a failing source is still usable: ok, detail says down
     assert body["checks"]["source_yahoo"] == {
-        "ok": False, "detail": "down, 2 failure(s), last SourceDown 3m ago"}
+        "ok": True, "detail": "down, 2 failure(s), last SourceDown 3m ago"}
     assert "last_error" not in r.text and "sekrit" not in r.text
 
 
@@ -550,20 +551,36 @@ def test_source_without_success_yet(db_session):
     assert deep_checks(db_session, NOW)["source_yahoo"] == Check(True, "ok, no success yet", False)
 
 
-def test_failing_source_is_degraded_not_down(client_deep, db_session):
+def test_down_source_alone_does_not_degrade(client_deep, db_session):
     healthy(db_session)
     failing(db_session)
     r = client_deep.get("/health/deep")
+    assert r.status_code == 200 and r.json()["status"] == "ok"
+
+
+def test_cooling_down_source_is_degraded_not_down(client_deep, db_session):
+    healthy(db_session)
+    failing(db_session, cooldown_until=NOW + timedelta(minutes=5))
+    r = client_deep.get("/health/deep")
     assert r.status_code == 200 and r.json()["status"] == "degraded"
+    assert r.json()["checks"]["source_yahoo"]["ok"] is False
 
 
-def test_critical_source_failure_is_down(client_deep, db_session, monkeypatch):
+def test_critical_source_cooling_down_is_down(client_deep, db_session, monkeypatch):
     monkeypatch.setattr(settings, "critical_sources", " yahoo, ,polygon ")
     assert settings.critical_sources_set == {"yahoo", "polygon"}
     healthy(db_session)
-    failing(db_session)
+    failing(db_session, cooldown_until=NOW + timedelta(minutes=5))
     r = client_deep.get("/health/deep")
     assert r.status_code == 503 and r.json()["status"] == "down"
+
+
+def test_critical_source_down_below_threshold_stays_ok(client_deep, db_session, monkeypatch):
+    monkeypatch.setattr(settings, "critical_sources", "yahoo")
+    healthy(db_session)
+    failing(db_session)
+    r = client_deep.get("/health/deep")
+    assert r.status_code == 200 and r.json()["status"] == "ok"
 
 
 def test_cooling_down_detail(client_deep, db_session):
