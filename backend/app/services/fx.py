@@ -12,6 +12,7 @@ from ..config import settings
 from ..providers.exchangerate import ExchangeRateProvider
 from ..providers.yahoo import YahooFinanceProvider
 from .log_redaction import redact_secrets
+from .waits import bounded
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +51,7 @@ class FxService:
 
             return rate
         except Exception as e:
-            logger.warning("FALLBACK [FX %s→%s]: API failed (%s), trying DB cache", from_currency.value, to_currency.value, redact_secrets(e))
+            logger.warning("FALLBACK [FX %s→%s]: API failed (%s), trying DB cache", from_currency.value, to_currency.value, redact_secrets(e) or type(e).__name__)
             # Fallback to database
             fx_rate = self.db.query(FxRate).filter(
                 FxRate.base_currency == from_currency,
@@ -179,7 +180,9 @@ class FxService:
             logger.warning("FALLBACK [FX]: no ExchangeRate API key, using free tier")
         if self._exchangerate is None:
             self._exchangerate = ExchangeRateProvider(api_key=api_key)
-        return await self._exchangerate.get_rate(from_currency.value, to_currency.value)
+        # Paced like every source: wait provider_wait_seconds at most, then
+        # fall through to the fx_rates row.
+        return await bounded(self._exchangerate.get_rate(from_currency.value, to_currency.value))
 
     async def _store_fx_rate(self, from_currency: Currency, to_currency: Currency, rate: float):
         """Store FX rate in database."""

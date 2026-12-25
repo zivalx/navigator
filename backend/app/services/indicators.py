@@ -10,6 +10,7 @@ from ..providers.alternative_me import AlternativeMeFearGreedProvider
 from ..providers.cnn import CNNFearGreedProvider
 from ..providers.yahoo import YahooFinanceProvider
 from . import breadth
+from .waits import bounded
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +139,8 @@ class IndicatorsService:
         except Exception as e:
             logger.warning("Indicator %s failed: %s", entry["key"], e)
             result["value"] = None
-            result["error"] = str(e)
+            # A timeout has no message of its own.
+            result["error"] = str(e) or type(e).__name__
 
         return result
 
@@ -146,11 +148,13 @@ class IndicatorsService:
         """Redis-cache sentiment provider fetches (indicators_cache_ttl, default 900s).
 
         A reading without a value is a failure (`connectors.BadData`), never cached.
+        The fetch waits `provider_wait_seconds` at most (a timeout is the
+        indicator's error).
         """
         cached = await cache.get(cache_key)
         if cached is not None and cached.get("value") is not None:
             return cached
-        data = await fetch_fn()
+        data = await bounded(fetch_fn())
         if data.get("value") is None:
             raise BadData(f"{source}: no value", source=source)
         await cache.set(cache_key, data, ttl=settings.indicators_cache_ttl)

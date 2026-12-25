@@ -6,7 +6,7 @@ the parsing; connector errors (`connectors.SourceError` subclasses) propagate.
 """
 from typing import Dict, Optional
 
-from connectors.fear_greed import CnnFearGreedClient
+from connectors.fear_greed import CnnFearGreedClient, CnnFearGreedConfig
 
 
 class CNNFearGreedProvider:
@@ -20,7 +20,7 @@ class CNNFearGreedProvider:
     def client(self) -> CnnFearGreedClient:
         """The connector client; the default one is built on first use."""
         if self._client is None:
-            self._client = CnnFearGreedClient()
+            self._client = CnnFearGreedClient(CnnFearGreedConfig(timeout=10))
         return self._client
 
     async def close(self):

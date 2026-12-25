@@ -87,7 +87,8 @@ fallback providers / features, none are required to run:
   (this process runs no jobs), e.g. for a second API process or a one-off shell
 - `YAHOO_REQUESTS_PER_SECOND` (default 8, outbound Yahoo pacing), `YAHOO_MAX_CONCURRENCY`
   (default 8)
-- `PROVIDER_WAIT_SECONDS` — default 5; see Source layer below
+- `PROVIDER_WAIT_SECONDS` — default 5; bounds paced quote fallbacks, the sentiment
+  indicators and the ExchangeRate-API fallback (see Source layer below)
 - `CRITICAL_SOURCES` — comma-separated source names, default empty; see Health below
 - `EXPORT_TOKEN` — `X-Export-Token` for `GET /api/export/positions` (trender); empty = 503
 - `CORS_ORIGINS` — comma-separated list, see `config.py`
@@ -115,7 +116,13 @@ for defaults.
   source calls. While a source cools down its calls raise `SourceCoolingDown` and the
   fallback chain moves on. Because pacing can queue a caller for a long time, each
   CoinGecko, Polygon and Finnhub quote call in the fallback chain is bounded by
-  `PROVIDER_WAIT_SECONDS`.
+  `PROVIDER_WAIT_SECONDS` (`services/waits.bounded`); so are the CNN and alternative.me
+  sentiment indicators (a timeout is the indicator's `error`, nothing cached) and the
+  ExchangeRate-API FX fallback (a timeout falls through to the `fx_rates` row). The CNN,
+  alternative.me, ExchangeRate-API and MarketAux connector configs use a 10 s request
+  timeout (Yahoo's default is already 10 s). CoinGecko's free-tier pacing (1 call per
+  2 s) makes each uncached crypto quote wait its turn; batching the held coins into one
+  call is a known follow-up.
 - **Provider fallback chains** live in `services/market_data.py`: crypto tries
   CoinGecko then Yahoo `<SYM>-USD`; stocks/ETFs/indices try Yahoo; stocks/ETFs (not
   indices) then try Polygon. Finnhub is the last live provider for every asset type,

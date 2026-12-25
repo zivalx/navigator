@@ -17,7 +17,7 @@ class MarketauxProvider:
     def client(self) -> MarketauxClient:
         """The connector client; the default one is built on first use."""
         if self._client is None:
-            self._client = MarketauxClient(MarketauxClientConfig(api_token=self.api_key))
+            self._client = MarketauxClient(MarketauxClientConfig(api_token=self.api_key, timeout=10))
         return self._client
 
     async def close(self):

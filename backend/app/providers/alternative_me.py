@@ -6,7 +6,7 @@ the parsing; connector errors (`connectors.SourceError` subclasses) propagate.
 """
 from typing import Dict, Optional
 
-from connectors.fear_greed import AlternativeMeClient
+from connectors.fear_greed import AlternativeMeClient, AlternativeMeConfig
 
 
 class AlternativeMeFearGreedProvider:
@@ -20,7 +20,7 @@ class AlternativeMeFearGreedProvider:
     def client(self) -> AlternativeMeClient:
         """The connector client; the default one is built on first use."""
         if self._client is None:
-            self._client = AlternativeMeClient()
+            self._client = AlternativeMeClient(AlternativeMeConfig(timeout=10))
         return self._client
 
     async def close(self):

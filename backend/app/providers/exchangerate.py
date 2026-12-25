@@ -18,7 +18,7 @@ class ExchangeRateProvider:
     def client(self) -> ExchangeRateClient:
         """The connector client; the default one is built on first use."""
         if self._client is None:
-            self._client = ExchangeRateClient(ExchangeRateClientConfig(api_key=self.api_key))
+            self._client = ExchangeRateClient(ExchangeRateClientConfig(api_key=self.api_key, timeout=10))
         return self._client
 
     async def close(self):
