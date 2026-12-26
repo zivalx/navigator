@@ -1,9 +1,13 @@
 import asyncio
+import math
 from typing import Dict, List, Optional
 from sqlalchemy.orm import Session
 import uuid
 import logging
 from datetime import datetime, timezone
+
+from connectors import Blocked, NotFound, RateLimited, SourceCoolingDown, SourceDown
+from connectors.coingecko import COIN_IDS
 
 from ..providers import PolygonProvider, FinnhubProvider, CoinGeckoProvider, YahooFinanceProvider, AlphaVantageProvider
 from ..cache import cache
@@ -28,6 +32,59 @@ def _reason(error: Exception) -> str:
     if isinstance(error, asyncio.TimeoutError):
         return "TimeoutError"
     return redact_secrets(error)
+
+
+class SymbolNotFound(ValueError):
+    """The source answered that there is no such symbol."""
+
+
+class QuoteUnavailable(ValueError):
+    """No provider could give a quote right now; the symbol may well exist.
+
+    The message carries each provider's (redacted) error. `detail` is the short
+    form for API clients; `retry_after` is in seconds, None when unknown.
+    """
+
+    def __init__(self, message: str, *, detail: str, retry_after: Optional[int] = None):
+        super().__init__(message)
+        self.detail = detail
+        self.retry_after = retry_after
+
+
+_FAILURES = (
+    (SourceCoolingDown, "cooling down"),
+    (RateLimited, "rate limited"),
+    (Blocked, "blocked"),
+    (SourceDown, "unreachable"),
+    (asyncio.TimeoutError, "timed out"),
+)
+
+
+def _retry_after(error: Exception) -> Optional[float]:
+    if isinstance(error, SourceCoolingDown) and error.until:
+        return (error.until - datetime.now(timezone.utc)).total_seconds()
+    return getattr(error, "retry_after", None)
+
+
+def _quote_failure(symbol: str, message: str, failures: Dict[str, Exception]) -> ValueError:
+    """The error for a quote that no provider gave.
+
+    Only Yahoo can say a symbol does not exist: the fallbacks cover part of the
+    market. For a coin CoinGecko lists, CoinGecko has to have answered too.
+    """
+    coin_unanswered = "coingecko" in failures and symbol.upper() in COIN_IDS
+    if isinstance(failures.get("yahoo"), NotFound) and not coin_unanswered:
+        return SymbolNotFound(message)
+
+    detail = "quote temporarily unavailable"
+    name = "yahoo" if "yahoo" in failures else next(iter(failures), None)
+    if name:
+        reason = next((text for kind, text in _FAILURES if isinstance(failures[name], kind)), "failed")
+        detail = f"{detail}: {name} {reason}"
+    # The soonest any provider is worth asking again.
+    waits = [wait for wait in map(_retry_after, failures.values()) if wait is not None]
+    retry_after = max(1, math.ceil(min(waits))) if waits else None
+    return QuoteUnavailable(message, detail=detail, retry_after=retry_after)
 
 
 class MarketDataService:
@@ -66,6 +123,7 @@ class MarketDataService:
 
         quote = None
         errors = []
+        failures: Dict[str, Exception] = {}
         provider_used = None
 
         # Always look up asset type from DB for known assets
@@ -86,6 +144,7 @@ class MarketDataService:
                 provider_used = "coingecko"
             except Exception as e:
                 errors.append(f"CoinGecko: {_reason(e)}")
+                failures["coingecko"] = e
             if not quote:
                 # Yahoo crypto pair; the quote keeps the caller's symbol.
                 yahoo_symbol = symbol.upper() if "-" in symbol else f"{symbol.upper()}-USD"
@@ -95,6 +154,7 @@ class MarketDataService:
                     provider_used = "yahoo"
                 except Exception as e:
                     errors.append(f"Yahoo: {redact_secrets(e)}")
+                    failures["yahoo"] = e
 
         # For stocks/ETFs/indices: Yahoo first (free, always available)
         if not quote and asset_type in ["stock", "etf", "index"]:
@@ -103,6 +163,7 @@ class MarketDataService:
                 provider_used = "yahoo"
             except Exception as e:
                 errors.append(f"Yahoo: {redact_secrets(e)}")
+                failures["yahoo"] = e
 
         # Try Polygon if configured (higher rate limits / more data)
         if not quote and asset_type in ["stock", "etf"] and self.polygon and usd_fallbacks_ok:
@@ -112,6 +173,7 @@ class MarketDataService:
                 logger.warning("FALLBACK [%s]: Yahoo failed, using Polygon. Errors: %s", symbol, "; ".join(errors))
             except Exception as e:
                 errors.append(f"Polygon: {_reason(e)}")
+                failures["polygon"] = e
 
         # Try Finnhub as last resort
         if not quote and self.finnhub and usd_fallbacks_ok:
@@ -121,6 +183,7 @@ class MarketDataService:
                 logger.warning("FALLBACK [%s]: upstream providers failed, using Finnhub. Errors: %s", symbol, "; ".join(errors))
             except Exception as e:
                 errors.append(f"Finnhub: {_reason(e)}")
+                failures["finnhub"] = e
 
         if quote:
             quote["source"] = provider_used
@@ -170,7 +233,8 @@ class MarketDataService:
                     "ageSeconds": age_seconds,
                 }
 
-            raise ValueError(f"Could not fetch quote for {symbol}. Errors: {'; '.join(errors)}")
+            message = f"Could not fetch quote for {symbol}. Errors: {'; '.join(errors)}"
+            raise _quote_failure(symbol, message, failures)
 
     async def get_quotes(self, symbols: List[str]) -> Dict[str, Dict]:
         """Get quotes for multiple symbols."""

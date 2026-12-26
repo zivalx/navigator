@@ -168,6 +168,12 @@ async def test_eod_snapshot_raises_when_an_asset_fails(eval_db, monkeypatch):
     async def no_portfolio(self, day):
         return None
 
+    async def no_fx_refresh(db):
+        return None
+
+    # On a weekend the failed asset does not block today's portfolio row, so the
+    # job goes on to refresh FX history.
+    monkeypatch.setattr(scheduler_module, "refresh_fx_history", no_fx_refresh)
     monkeypatch.setattr(MarketDataService, "get_quote", get_quote)
     monkeypatch.setattr(scheduler_module.PortfolioService, "compute_daily_snapshot", no_portfolio)
     with pytest.raises(RuntimeError, match="1 asset"):
