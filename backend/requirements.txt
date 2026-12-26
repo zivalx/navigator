@@ -17,7 +17,7 @@ pydantic==2.13.4
 pydantic-settings==2.14.2
 
 # HTTP client
-connectors[yahoo-bulk] @ https://github.com/zivalx/collectors/archive/refs/tags/v0.2.0.tar.gz
+connectors[yahoo-bulk] @ https://github.com/zivalx/collectors/archive/refs/tags/v0.2.1.tar.gz
 httpx==0.28.1
 aiohttp==3.11.11
 
