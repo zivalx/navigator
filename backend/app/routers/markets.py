@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 from typing import List, Optional
 
 from ..database import get_db
-from ..services.market_data import MarketDataService
+from ..services.market_data import MarketDataService, QuoteUnavailable, SymbolNotFound
 from ..services.indicators import IndicatorsService
 
 router = APIRouter()
@@ -19,12 +19,18 @@ async def search_assets(q: str, limit: int = 10, db: Session = Depends(get_db)):
 
 @router.get("/quote/{symbol}")
 async def get_quote(symbol: str, db: Session = Depends(get_db)):
-    """Get real-time quote for a symbol."""
+    """Get real-time quote for a symbol.
+
+    404: no such symbol. 503: no provider can quote it right now.
+    """
     market_service = MarketDataService(db)
     try:
         quote = await market_service.get_quote(symbol)
-    except ValueError as e:
+    except SymbolNotFound as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except QuoteUnavailable as e:
+        headers = {"Retry-After": str(e.retry_after)} if e.retry_after else None
+        raise HTTPException(status_code=503, detail=e.detail, headers=headers)
     return quote
 
 
