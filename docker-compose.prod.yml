@@ -64,7 +64,8 @@ services:
     networks:
       - navigator-net
     stop_grace_period: 30s
-    mem_limit: 512m
+    # The worker that leads the scheduler keeps ~400 MB after the S&P 500 breadth download, the other ~150 MB.
+    mem_limit: 768m
 
   frontend:
     container_name: navigator-frontend
