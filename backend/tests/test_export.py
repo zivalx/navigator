@@ -150,8 +150,8 @@ def test_asset_in_two_watchlists_and_held(db_session, monkeypatch):
 
 def test_highest_watchlist_target_wins(db_session, monkeypatch):
     a = make_asset(db_session, "TWO")
-    add_to_watchlist(db_session, a, "Core", target_price=40.0)
     add_to_watchlist(db_session, a, "Tech", target_price=52.5)
+    add_to_watchlist(db_session, a, "Core", target_price=40.0)
     add_to_watchlist(db_session, a, "Ideas")            # no target
     asset = get_export(db_session, monkeypatch).json()["assets"][0]
     assert asset["watchlist_target_price"] == 52.5
