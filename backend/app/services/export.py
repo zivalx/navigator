@@ -26,13 +26,16 @@ def build_positions_export(db: Session) -> PositionsExport:
         lots_by_asset[lot.asset_id].append(lot)
 
     watchlists_by_asset = defaultdict(set)
+    target_by_asset = {}  # highest positive target over all watchlists
     rows = (
-        db.query(WatchlistItem.asset_id, Watchlist.name)
+        db.query(WatchlistItem.asset_id, Watchlist.name, WatchlistItem.target_price)
         .join(Watchlist, Watchlist.id == WatchlistItem.watchlist_id)
         .all()
     )
-    for asset_id, name in rows:
+    for asset_id, name, target in rows:
         watchlists_by_asset[asset_id].add(name)
+        if target is not None and target > 0:
+            target_by_asset[asset_id] = max(target, target_by_asset.get(asset_id, target))
 
     included = set(lots_by_asset) | set(watchlists_by_asset)
     assets = []
@@ -45,6 +48,7 @@ def build_positions_export(db: Session) -> PositionsExport:
                 asset,
                 lots_by_asset.get(asset.id, []),
                 sorted(watchlists_by_asset.get(asset.id, set())),
+                target_by_asset.get(asset.id),
             )
             if company is not None:
                 exported.company = ExportedCompany(
@@ -63,7 +67,7 @@ def build_positions_export(db: Session) -> PositionsExport:
     )
 
 
-def _export_asset(asset: Asset, lots, watchlists) -> ExportedAsset:
+def _export_asset(asset: Asset, lots, watchlists, watchlist_target_price) -> ExportedAsset:
     positive = [l for l in lots if l.quantity > 0]
     total_quantity = sum(l.quantity for l in positive)
     held = total_quantity > 0
@@ -77,6 +81,7 @@ def _export_asset(asset: Asset, lots, watchlists) -> ExportedAsset:
         market_region=_value(asset.market_region),
         currency=_value(asset.currency),
         watchlists=watchlists,
+        watchlist_target_price=watchlist_target_price,
     )
 
     if not held:

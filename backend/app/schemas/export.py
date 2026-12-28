@@ -34,6 +34,7 @@ class ExportedAsset(BaseModel):
     cost_basis_issue: Optional[str] = None
     first_purchase_date: Optional[str] = None
     watchlists: List[str]
+    watchlist_target_price: Optional[float] = None
     company: Optional[ExportedCompany] = None
 
 

@@ -47,13 +47,14 @@ def add_lot(db, asset, quantity, avg_cost, account="A", cost_currency=Currency.U
     return lot
 
 
-def add_to_watchlist(db, asset, name):
+def add_to_watchlist(db, asset, name, target_price=None):
     wl = db.query(Watchlist).filter(Watchlist.name == name).first()
     if wl is None:
         wl = Watchlist(id=str(uuid.uuid4()), name=name)
         db.add(wl)
         db.commit()
-    db.add(WatchlistItem(id=str(uuid.uuid4()), watchlist_id=wl.id, asset_id=asset.id))
+    db.add(WatchlistItem(id=str(uuid.uuid4()), watchlist_id=wl.id, asset_id=asset.id,
+                         target_price=target_price))
     db.commit()
 
 
@@ -147,6 +148,32 @@ def test_asset_in_two_watchlists_and_held(db_session, monkeypatch):
     assert assets[0]["held"] is True
 
 
+def test_highest_watchlist_target_wins(db_session, monkeypatch):
+    a = make_asset(db_session, "TWO")
+    add_to_watchlist(db_session, a, "Tech", target_price=52.5)
+    add_to_watchlist(db_session, a, "Core", target_price=40.0)
+    add_to_watchlist(db_session, a, "Ideas")            # no target
+    asset = get_export(db_session, monkeypatch).json()["assets"][0]
+    assert asset["watchlist_target_price"] == 52.5
+    assert asset["watchlists"] == ["Core", "Ideas", "Tech"]
+
+
+def test_no_target_or_zero_target_is_null(db_session, monkeypatch):
+    add_to_watchlist(db_session, make_asset(db_session, "NONE"), "Core")
+    add_to_watchlist(db_session, make_asset(db_session, "ZERO"), "Core", target_price=0.0)
+    assets = get_export(db_session, monkeypatch).json()["assets"]
+    assert [x["watchlist_target_price"] for x in assets] == [None, None]
+
+
+def test_held_asset_carries_watchlist_target(db_session, monkeypatch):
+    a = make_asset(db_session, "OWN")
+    add_lot(db_session, a, 1, 10)
+    add_to_watchlist(db_session, a, "Core", target_price=8.0)
+    asset = get_export(db_session, monkeypatch).json()["assets"][0]
+    assert asset["held"] is True
+    assert asset["watchlist_target_price"] == 8.0
+
+
 def test_unrelated_asset_excluded(db_session, monkeypatch):
     make_asset(db_session, "LONELY")
     b = make_asset(db_session, "KEEP")
@@ -170,7 +197,7 @@ def test_envelope(db_session, monkeypatch):
         "navigator_asset_id", "symbol", "name", "exchange", "asset_type",
         "market_region", "currency", "held", "total_quantity", "avg_cost",
         "avg_cost_currency", "cost_basis_complete", "cost_basis_issue",
-        "first_purchase_date", "watchlists", "company",
+        "first_purchase_date", "watchlists", "company", "watchlist_target_price",
     }
     assert "account_name" not in r.text
     assert "tags" not in r.text
