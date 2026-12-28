@@ -17,18 +17,22 @@ def utc(*args):
     return datetime(*args, tzinfo=timezone.utc)
 
 
-# --- _latest_ny_weekday_slot -------------------------------------------------
+# --- _latest_ny_slot ---------------------------------------------------------
 
 def test_slot_saturday_is_friday():
-    assert sm._latest_ny_weekday_slot(utc(2026, 12, 19, 12), 16, 30) == utc(2026, 12, 18, 21, 30)
+    assert sm._latest_ny_slot(utc(2026, 12, 19, 12), 16, 30, weekdays_only=True) == utc(2026, 12, 18, 21, 30)
 
 
 def test_slot_monday_before_is_friday():
-    assert sm._latest_ny_weekday_slot(utc(2026, 12, 21, 21, 29), 16, 30) == utc(2026, 12, 18, 21, 30)
+    assert sm._latest_ny_slot(utc(2026, 12, 21, 21, 29), 16, 30, weekdays_only=True) == utc(2026, 12, 18, 21, 30)
 
 
 def test_slot_monday_at_slot_is_monday():
-    assert sm._latest_ny_weekday_slot(utc(2026, 12, 21, 21, 30), 16, 30) == utc(2026, 12, 21, 21, 30)
+    assert sm._latest_ny_slot(utc(2026, 12, 21, 21, 30), 16, 30, weekdays_only=True) == utc(2026, 12, 21, 21, 30)
+
+
+def test_slot_counts_weekends_by_default():
+    assert sm._latest_ny_slot(utc(2026, 12, 28, 6), 16, 30) == utc(2026, 12, 27, 21, 30)
 
 
 def test_latest_eod_slot_wrapper_unchanged():
@@ -66,6 +70,20 @@ def test_not_started_compares_with_slot(db_session):
     row.last_started_at = slot - timedelta(minutes=1)
     db_session.commit()
     assert sm._slot_not_started(db_session, "eod_snapshot", 16, 30, now, HOUR) is True
+
+
+def test_weekend_slot_counts(db_session):
+    """The jobs run every day, so a Sunday slot missed while the host slept is caught up on
+    Monday morning; otherwise health calls them overdue until Monday's own run."""
+    db_session.add(JobHeartbeat(
+        job_name="eod_snapshot",
+        last_started_at=utc(2026, 12, 26, 21, 57), last_success_at=utc(2026, 12, 26, 21, 57),
+    ))
+    db_session.commit()
+    monday = utc(2026, 12, 28, 6)
+    assert sm._slot_not_started(db_session, "eod_snapshot", 16, 30, monday, HOUR) is True
+    # Sunday before that day's slot: Saturday's run is the latest one due.
+    assert sm._slot_not_started(db_session, "eod_snapshot", 16, 30, utc(2026, 12, 27, 12), HOUR) is False
 
 
 def test_not_started_naive_timestamp_is_utc(db_session):

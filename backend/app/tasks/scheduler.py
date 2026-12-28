@@ -889,26 +889,28 @@ async def notify_triggered_alerts(db) -> None:
 EOD_SNAPSHOT_HOUR, EOD_SNAPSHOT_MINUTE = 16, 30
 
 
-def _latest_ny_weekday_slot(now: datetime, hour: int, minute: int) -> datetime:
-    """The most recent `hour:minute` New York slot on a weekday that is not
-    after `now` (aware UTC). Holidays are not modelled."""
+def _latest_ny_slot(
+    now: datetime, hour: int, minute: int, *, weekdays_only: bool = False
+) -> datetime:
+    """The most recent `hour:minute` New York slot that is not after `now`
+    (aware UTC). Holidays are not modelled."""
     zone = ZoneInfo(NEW_YORK)
     local_day = now.astimezone(zone).date()
     for back in range(8):
         day = local_day - timedelta(days=back)
-        if day.weekday() >= 5:
+        if weekdays_only and day.weekday() >= 5:
             continue
         slot = datetime.combine(day, dt_time(hour, minute), tzinfo=zone).astimezone(
             timezone.utc
         )
         if slot <= now:
             return slot
-    raise AssertionError("unreachable: a weekday slot exists within 8 days")
+    raise AssertionError("unreachable: a slot exists within 8 days")
 
 
 def _latest_eod_slot(now: datetime) -> datetime:
     """The latest 16:30 New York weekday slot that is not after `now`."""
-    return _latest_ny_weekday_slot(now, EOD_SNAPSHOT_HOUR, EOD_SNAPSHOT_MINUTE)
+    return _latest_ny_slot(now, EOD_SNAPSHOT_HOUR, EOD_SNAPSHOT_MINUTE, weekdays_only=True)
 
 
 def _eod_snapshot_missed(db, now: datetime) -> bool:
@@ -951,14 +953,14 @@ def _slot_not_started(
     db, job_name: str, hour: int, minute: int, now: datetime, settle: timedelta
 ) -> bool:
     """True when a daily New York slot passed without the job even starting:
-    the US session is closed, the latest weekday `hour:minute` slot is at or
-    before `now - settle`, and the job's `last_started_at` is missing or
+    the US session is closed, the latest `hour:minute` slot (weekends too: these
+    crons run every day) is at or before `now - settle`, and the job's `last_started_at` is missing or
     earlier than that slot. Uses `last_started_at`, not `last_success_at`, so a
     run that failed is not retried every few minutes. Never true while the
     session is open (intraday prices would be stored as the close)."""
     if is_in_session("US", now):
         return False
-    slot = _latest_ny_weekday_slot(now, hour, minute)
+    slot = _latest_ny_slot(now, hour, minute)
     if slot > now - settle:
         return False
     last = (
@@ -999,7 +1001,7 @@ async def missed_daily_slots() -> None:
             db.close()
         if not missed:
             continue
-        slot = _latest_ny_weekday_slot(now, hour, minute)
+        slot = _latest_ny_slot(now, hour, minute)
         logger.info(
             "missed_daily_slots: %s slot %s was not run, running now",
             job_name,
